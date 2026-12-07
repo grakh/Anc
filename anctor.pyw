@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.8'
+ver = 'Anctor V8.9'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -603,6 +603,7 @@ def _clusterize(raw_intersections, cluster_threshold=0.3):
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'anctor_settings.json')
 DEFAULT_SETTINGS = {'poll_count': 10, 'poll_interval': 5, 'auto_collisions': 0, 'auto_fix': 0,
                     'fix_backup': 1,
+                    'warn_pairs': 1,     # предупреждать: контур без парной обточки (второй проход)
                     # Fix G-code: ОДНО значение R_min на всю папку (одинаковая геометрия у всех программ)
                     'fix_dtip': 0.15,    # макс. превышение площадки (Tool-R) над номиналом, мм
                     'fix_ang': 90,       # макс. угол заточки, ° (если в программе меньше - берётся этот)
@@ -962,6 +963,142 @@ def _nf_curve_gap(ca, cb):
                 break
         return w
     return max(one(ca, cb), one(cb, ca))
+
+
+# ============================================================
+# === ПАРНАЯ ОБТОЧКА: у контура должен быть второй проход ===
+# ============================================================
+# Каждый нож обтачивается двумя проходами: контур и его обратный проход -
+# та же геометрия в другую сторону (G42 ставит инструмент с другой стороны).
+# В AlphaCAM второй проход иногда забывают, и нож обрабатывается с одной
+# стороны. Проверяем по геометрии, а не по вершинам: CAM аппроксимирует
+# каждый проход отдельно, поэтому вершины не совпадают (в боевых программах
+# расхождение пар до 30 мкм, а до соседнего ножа - 17 мм).
+PAIR_TOL = 0.10      # мм: допустимое расхождение пары
+PAIR_CELL = 0.5      # мм: ячейка индекса при быстром сравнении кривых
+PAIR_PTS = 160       # точек на контур при сравнении
+
+
+def _nc_el_points(e, step):
+    """Точки элемента контура nc_contours (без начальной точки)."""
+    x0, y0, x1, y1 = e['x0'], e['y0'], e['x1'], e['y1']
+    if e['mode'] == 1:
+        L = math.hypot(x1 - x0, y1 - y0)
+        n = max(1, int(math.ceil(L / step)))
+        return [(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n) for k in range(1, n + 1)]
+    R = abs(float(e['R']))
+    dx, dy = x1 - x0, y1 - y0
+    d = math.hypot(dx, dy)
+    if R <= 0 or d < 1e-12 or d > 2 * R + 1e-9:
+        return [(x1, y1)]
+    h = math.sqrt(max(R * R - d * d / 4.0, 0.0))
+    sg = -1 if e['mode'] == 2 else 1
+    cx = (x0 + x1) / 2.0 + sg * (-dy) / d * h
+    cy = (y0 + y1) / 2.0 + sg * dx / d * h
+    a0 = math.atan2(y0 - cy, x0 - cx)
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    sw = a1 - a0
+    if e['mode'] == 2:
+        while sw > 0:
+            sw -= 2 * math.pi
+    else:
+        while sw < 0:
+            sw += 2 * math.pi
+    n = max(1, int(math.ceil(abs(sw) * R / step)))
+    return [(cx + R * math.cos(a0 + sw * k / n), cy + R * math.sin(a0 + sw * k / n))
+            for k in range(1, n + 1)]
+
+
+def _nc_points(c, limit=PAIR_PTS):
+    """[(x, y)] по контуру - равномерно по длине, не больше limit точек."""
+    els = c['els']
+    total = 0.0
+    for e in els:
+        total += max(1e-9, math.hypot(e['x1'] - e['x0'], e['y1'] - e['y0']))
+    step = max(PAIR_CELL / 2.0, total / float(limit))
+    out = []
+    for e in els:
+        out.extend(_nc_el_points(e, step))
+    return out
+
+
+def _nc_index(c):
+    """{(gx, gy): [элементы]} - чтобы искать расстояние по соседним ячейкам."""
+    idx = {}
+    for e in c['els']:
+        for x, y in _nc_el_points(e, PAIR_CELL / 2.0):
+            idx.setdefault((int(math.floor(x / PAIR_CELL)), int(math.floor(y / PAIR_CELL))), []).append(e)
+    return idx
+
+
+def _nc_dist(idx, els, px, py):
+    """Расстояние от точки до кривой (элементы из ячеек 3x3, иначе все)."""
+    gx, gy = int(math.floor(px / PAIR_CELL)), int(math.floor(py / PAIR_CELL))
+    best = None
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for e in idx.get((gx + dx, gy + dy), ()):
+                d = _nf_el_dist(e, px, py)
+                if d is not None and (best is None or d < best):
+                    best = d
+    if best is None:
+        for e in els:
+            d = _nf_el_dist(e, px, py)
+            if d is not None and (best is None or d < best):
+                best = d
+    return best
+
+
+def _nc_dir_gap(pts, idx, els, tol):
+    """Наибольшее расстояние от точек одного контура до кривой другого; None - больше tol."""
+    worst = 0.0
+    for px, py in pts:
+        d = _nc_dist(idx, els, px, py)
+        if d is None or d > tol:
+            return None
+        if d > worst:
+            worst = d
+    return worst
+
+
+def nc_unpaired(conts, tol=PAIR_TOL):
+    """Контуры без парного прохода. conts: {(файл, №): контур}.
+    Возвращает (partner, unpaired); ключи - как в conts.
+    Парой считаются контуры с противоположной ориентацией, одинаковым габаритом
+    (±tol) и кривыми, лежащими друг на друге в пределах tol."""
+    sig, pts, idx = {}, {}, {}
+    for k, c in conts.items():
+        s = _nf_contour_sig(c)
+        if not s or not c['ok']:
+            continue                      # незамкнутый/неразобранный - не проверяем
+        sig[k] = s
+        pts[k] = _nc_points(c)
+        idx[k] = _nc_index(c)
+    keys = sorted(sig)
+    cands = []
+    for i, ka in enumerate(keys):
+        oa, ba, _ = sig[ka]
+        for kb in keys[i + 1:]:
+            ob, bb, _ = sig[kb]
+            if oa == ob:
+                continue
+            if max(abs(u - v) for u, v in zip(ba, bb)) > tol:
+                continue
+            g1 = _nc_dir_gap(pts[ka], idx[kb], conts[kb]['els'], tol)
+            if g1 is None:
+                continue
+            g2 = _nc_dir_gap(pts[kb], idx[ka], conts[ka]['els'], tol)
+            if g2 is None:
+                continue
+            cands.append((max(g1, g2), ka, kb))
+    cands.sort()
+    used, partner = set(), {}
+    for g, ka, kb in cands:                # жадно: сначала самые точные совпадения
+        if ka in used or kb in used:
+            continue
+        used |= {ka, kb}
+        partner[ka], partner[kb] = kb, ka
+    return partner, [k for k in keys if k not in used]
 
 
 def _nf_rebuild_one(part, canon, tol=0.001):
@@ -2266,6 +2403,7 @@ class ErrAnc(Frame):
         self.parent = parent
         self.file_vars = {}
         self.cached_paths = {}
+        self._unpaired = []         # контуры без парной обточки (для отрисовки)
         self.equidistant = 0.85
         self.settings = load_settings()
         self._poll_job = None       # id таймера after()
@@ -2289,6 +2427,7 @@ class ErrAnc(Frame):
             self.rowconfigure(index=r, weight=1)
         Label(self, text='Подложка (Изображение):', font=("Calibri", 11, "bold")).grid(row=0, column=0, sticky=W, padx=5)
         Label(self, text='Лог проверки:', font=("Calibri", 11, "bold")).grid(row=0, column=2, sticky=W, padx=5)
+        Label(self, text='Комментарии:', font=("Calibri", 11, "bold")).grid(row=10, column=2, sticky=W, padx=5)
         Label(self, text='Визуализация путей (G-код):', font=("Calibri", 11, "bold")).grid(row=0, column=4, sticky=W, padx=5)
         self.scale = 1.0
         self.init_canvas()
@@ -2397,14 +2536,12 @@ class ErrAnc(Frame):
         self.text = text
 
     def com_widgets(self):
-        f_com = Frame(self)
-        f_com.grid(row=11, column=2, padx=5, pady=5, sticky=NSEW)
-        cbar_com = Scrollbar(f_com, orient=VERTICAL)
-        text_com = Text(f_com, relief=RIDGE, height=6, width=45)
-        cbar_com.config(command=text_com.yview)
-        text_com.config(yscrollcommand=cbar_com.set)
-        cbar_com.pack(side=RIGHT, fill=Y)
-        text_com.pack(side=LEFT, fill=BOTH, expand=True)
+        sbar1 = Scrollbar(self, orient=VERTICAL)
+        text_com = Text(self, relief=RIDGE, height=5, width=45)
+        sbar1.config(command=text_com.yview)
+        text_com.config(yscrollcommand=sbar1.set)
+        sbar1.grid(row=11, column=3, sticky=S+N)
+        text_com.grid(row=11, column=2, ipadx=5, ipady=5, padx=5, pady=5, sticky=E+W+S+N)
         self.text_com = text_com
 
     def plot_widgets(self):
@@ -2664,9 +2801,11 @@ class ErrAnc(Frame):
             current_x, current_y = 0.0, 0.0
             current_mode = 0
             cutting_started = False
+            text_all = ''
             try:
                 with open(files, 'r', encoding='utf-8', errors='ignore') as f:
-                    for line in f:
+                    text_all = f.read()          # нужен и для проверки парной обточки
+                for line in text_all.splitlines():
                         g_match = re.search(r'\bG0*([0-3])\b', line, re.IGNORECASE)
                         if g_match:
                             current_mode = int(g_match.group(1))
@@ -2801,6 +2940,14 @@ class ErrAnc(Frame):
                 'g0': g0_moves,
                 'cut': cut_paths
             }
+            # контуры - для проверки парной обточки (3D и программы мелких углов не проверяем)
+            try:
+                self.cached_paths[files]['conts'] = nc_contours(text_all) if text_all else {}
+            except Exception as e:
+                self.cached_paths[files]['conts'] = {}
+                self.puts('Ошибка разбора контуров: %s' % e, 1)
+            self.cached_paths[files]['pair_skip'] = (
+                not text_all or nc_is_3d(text_all) or nc_is_corner(fl, self.settings.get('fix_corner_mask', 'corner')))
             # --- разбор PART'ов для проверки лидов ---
             try:
                 lead_parts, lead_eq = parse_anc_parts(files)
@@ -2843,6 +2990,7 @@ class ErrAnc(Frame):
         self.puts('='*30)
 
         self.redraw_plots()
+        self.check_pairs()
         self.entr.focus()
         if mark and not from_dialog and self.settings.get('auto_collisions'):
             self.update_idletasks()
@@ -2859,6 +3007,7 @@ class ErrAnc(Frame):
     def redraw_plots(self):
         self.plot_canvas.delete("path")
         self.plot_canvas.delete("intersection")
+        self.plot_canvas.delete("unpaired")
 
         self._view = [1.0, 0.0, 0.0]
         if not self.cached_paths or self.g_min_x == float('inf'): return
@@ -2910,6 +3059,77 @@ class ErrAnc(Frame):
                     )
 
         self.plot_canvas.configure(scrollregion=self.plot_canvas.bbox('all'))
+        self._draw_unpaired()
+
+    # ---------- парная обточка ----------
+    def check_pairs(self):
+        """Предупреждение: у контура нет второго прохода (парной обточки).
+        Пара - тот же контур в обратную сторону (G42 с другой стороны инструмента)."""
+        self._unpaired = []
+        if not self.settings.get('warn_pairs', 1):
+            return
+        conts = {}
+        files = 0
+        for f, data in self.cached_paths.items():
+            if data.get('pair_skip'):
+                continue
+            cc = data.get('conts') or {}
+            if not cc:
+                continue
+            files += 1
+            for ct, c in cc.items():
+                conts[(f, ct)] = c
+        if not conts:
+            return
+        partner, unpaired = nc_unpaired(conts)
+        self._unpaired = unpaired
+        skipped = len(conts) - len(partner) - len(unpaired)
+        if skipped:
+            self.puts('Парная обточка: %d контуров не проверено (незамкнутые/сложные)' % skipped, 4)
+        if not unpaired:
+            self.puts('Парная обточка: все контуры с парой (%d в %d файлах)' % (len(conts), files), 4)
+            return
+        byf = {}
+        for f, ct in unpaired:
+            byf.setdefault(f, []).append(ct)
+        self.puts('Парная обточка: БЕЗ ПАРЫ %d контуров в %d файлах - проверить в AlphaCAM' % (len(unpaired), len(byf)), 1)
+        for f in sorted(byf):
+            nums = sorted(byf[f])
+            self.puts('  ! %s: %d (№ %s)' % (os.path.basename(f), len(nums),
+                                             ', '.join(map(str, nums[:8])) + ('…' if len(nums) > 8 else '')), 1)
+        self._draw_unpaired()
+
+    def _draw_unpaired(self):
+        """Контуры без пары - красным поверх путей (номера - как у G12)."""
+        self.plot_canvas.delete("unpaired")
+        if not self._unpaired or self.g_min_x == float('inf'):
+            return
+        w, h, pad = 750, 550, 40
+        dx = (self.g_max_x - self.g_min_x) or 1
+        dy = (self.g_max_y - self.g_min_y) or 1
+        scale = min((w - 2 * pad) / dx, (h - 2 * pad) / dy)
+
+        def to_screen(x, y):
+            return pad + (x - self.g_min_x) * scale, h - pad - (y - self.g_min_y) * scale
+
+        for f, ct in self._unpaired:
+            var = self.file_vars.get(f)
+            if var is not None and not var.get():
+                continue
+            c = (self.cached_paths.get(f) or {}).get('conts', {}).get(ct)
+            if not c:
+                continue
+            pts = _nc_points(c, 800)
+            if len(pts) < 2:
+                continue
+            xy = []
+            for x, y in pts:
+                sx, sy = to_screen(x, y)
+                xy.extend((sx, sy))
+            self.plot_canvas.create_line(xy, fill='#CC0000', width=3, tags='unpaired')
+            sx, sy = to_screen(c['start'][0], c['start'][1])
+            self.plot_canvas.create_text(sx, sy - 10, text='без пары №%d' % ct, fill='#CC0000',
+                                         font=("Calibri", 8, "bold"), tags='unpaired')
 
     def check_intersections(self, only=None):
         self._busy = True
@@ -3044,6 +3264,7 @@ class ErrAnc(Frame):
     def clear(self):
         self.stop_watch()
         self.help()
+        self._unpaired = []
         self.entr.delete(0, 'end')
         self.repl.delete(0, 'end')
         if hasattr(self, 'plot_canvas'): self.plot_canvas.delete("all")
@@ -3150,11 +3371,14 @@ class ErrAnc(Frame):
         Label(win, text='0 опросов — опрос выключен', fg='gray').grid(row=3, column=0, columnspan=2, padx=10)
         auto_var = IntVar(value=1 if self.settings.get('auto_collisions') else 0)
         afix_var = IntVar(value=1 if self.settings.get('auto_fix') else 0)
+        wpar_var = IntVar(value=1 if self.settings.get('warn_pairs', 1) else 0)
         fa = Frame(win); fa.grid(row=4, column=0, columnspan=2, sticky=W, padx=10, pady=(6, 0))
         Checkbutton(fa, text='Автопроверка столкновений (*_R.anc, без revers)',
                     variable=auto_var).pack(anchor=W)
         Checkbutton(fa, text='Авто Fix G-code (перед проверкой, без вопросов)',
                     variable=afix_var).pack(anchor=W)
+        Checkbutton(fa, text='Проверять парную обточку (второй проход контура)',
+                    variable=wpar_var).pack(anchor=W)
         fxh = Frame(win); fxh.grid(row=5, column=0, columnspan=2, sticky=W, padx=10, pady=(8, 0))
         Label(fxh, text='Fix G-code', font=("Calibri", 10, "bold")).pack(side=LEFT)
         frad_var = IntVar(value=1 if self.settings.get('fix_radius', 1) else 0)
@@ -3203,6 +3427,7 @@ class ErrAnc(Frame):
             self.settings['poll_interval'] = t
             self.settings['auto_collisions'] = auto_var.get()
             self.settings['auto_fix'] = afix_var.get()
+            self.settings['warn_pairs'] = wpar_var.get()
             self.settings.update(fixv)
             self.settings['fix_corner_mask'] = corner_e.get().strip()
             self.settings['fix_backup'] = bak_var.get()
