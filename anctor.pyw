@@ -1,6 +1,6 @@
 #! python3
 # -*- coding: utf-8 -*-
-import sys, os, traceback
+import sys, os, traceback, time
 
 def _fatal(msg):
     """Показать ошибку запуска в окне и записать в лог рядом со скриптом."""
@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.18'
+ver = 'Anctor V8.20'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -1118,7 +1118,7 @@ def _nc_self_x(c, step=0.3, cell=1.0):
     return False
 
 
-def nc_unpaired(conts, tol=PAIR_TOL):
+def nc_unpaired(conts, tol=PAIR_TOL, progress=None):
     """Контуры без парного прохода. conts: {(файл, №): контур}.
     Возвращает (partner, unpaired); ключи - как в conts.
     Парой считаются контуры с противоположной ориентацией, одинаковым габаритом
@@ -1126,7 +1126,10 @@ def nc_unpaired(conts, tol=PAIR_TOL):
     точно, но часть точек уходит дальше (CAM сшил кусок обточки «перемычкой»),
     пара всё равно признаётся: таких точек должно быть меньше 15%."""
     sig, pts, idx = {}, {}, {}
-    for k, c in conts.items():
+    items = list(conts.items())
+    for i, (k, c) in enumerate(items):
+        if progress is not None and i % 20 == 0:
+            progress(i, len(items))
         s = _nf_contour_sig(c)
         if not s or not c['ok']:
             continue                      # незамкнутый/неразобранный - не проверяем
@@ -1136,6 +1139,8 @@ def nc_unpaired(conts, tol=PAIR_TOL):
     keys = sorted(sig)
     cands = []
     for i, ka in enumerate(keys):
+        if progress is not None and i % 10 == 0:
+            progress(i, len(keys))
         oa, ba, _ = sig[ka]
         for kb in keys[i + 1:]:
             ob, bb, _ = sig[kb]
@@ -3013,7 +3018,15 @@ class ErrAnc(Frame):
         self.cached_paths = {}
         self.g_min_x, self.g_max_x = float('inf'), float('-inf')
         self.g_min_y, self.g_max_y = float('inf'), float('-inf')
-        for files in allanc:
+        # прогресс чтения папки: большой файл читается несколько секунд,
+        # без движения полоски кажется, что программа висит
+        _n_files = max(len(allanc), 1)
+        self.progress.config(mode='indeterminate')
+        self.progress.start(15)
+        self.update_idletasks()
+        for _fi, files in enumerate(allanc, 1):
+            self.lbl.config(text='Чтение %d/%d: %s' % (_fi, _n_files, os.path.basename(files)))
+            self._pulse()
             fl = files[files.rfind('\\')+1:]
             angle = fl.split('_')
             mr = fl[fl.rfind('_')+1:fl.rfind('.')]
@@ -3039,7 +3052,9 @@ class ErrAnc(Frame):
             try:
                 with open(files, 'r', encoding='utf-8', errors='ignore') as f:
                     text_all = f.read()          # нужен и для проверки парной обточки
-                for line in text_all.splitlines():
+                for _ln, line in enumerate(text_all.splitlines()):
+                    if _ln % 2000 == 0:
+                        self._pulse()
                         g_match = re.search(r'\bG0*([0-3])\b', line, re.IGNORECASE)
                         if g_match:
                             current_mode = int(g_match.group(1))
@@ -3220,13 +3235,26 @@ class ErrAnc(Frame):
                 self.puts('Нет точек для сверления', 3)
             self.puts('-'*30)
             self.puts()
+            self._pulse()
 
         self.puts(f'Радиус инструмента (эквидистанта) = {self.equidistant}', 4)
         self.puts('='*30)
 
-        self.redraw_plots()
-        self.check_pairs()
-        self.check_kinks()
+        # отрисовка и проверки - показываем, что работа идёт (полоска бежит),
+        # затем сразу сбрасываем её: она общая с проверкой столкновений и Fix
+        self.lbl.config(text='Отрисовка путей...')
+        self.update_idletasks()
+        try:
+            self.redraw_plots()
+            self.lbl.config(text='Проверка парной обточки и углов...')
+            self.update_idletasks()
+            self.check_pairs()
+            self.check_kinks()
+        finally:
+            self.progress.stop()
+            self.progress.config(mode='determinate', value=0, maximum=1)
+            self.lbl.config(text=tDir)
+            self.update_idletasks()
         self.entr.focus()
         if mark and not from_dialog and self.settings.get('auto_collisions'):
             self.update_idletasks()
@@ -3255,6 +3283,7 @@ class ErrAnc(Frame):
         scale = min((w - pad * 2) / dx, (h - pad * 2) / dy)
 
         for file_path, path_data in self.cached_paths.items():
+            self._pulse()
             if self.file_vars[file_path].get():
                 fl_lower = os.path.basename(file_path).lower()
                 if '_revers' in fl_lower:
@@ -3300,6 +3329,16 @@ class ErrAnc(Frame):
         self._draw_kinks()
 
     # ---------- парная обточка ----------
+    def _pulse(self):
+        """Дать Tk перерисовать прогресс во время длинной операции (не чаще 6 раз в секунду)."""
+        now = time.time()
+        if now - getattr(self, '_pulse_t', 0.0) > 0.15:
+            self._pulse_t = now
+            try:
+                self.update()
+            except Exception:
+                pass
+
     def check_pairs(self):
         """Предупреждение: у контура нет второго прохода (парной обточки).
         Пара - тот же контур в обратную сторону (G42 с другой стороны инструмента)."""
@@ -3320,7 +3359,7 @@ class ErrAnc(Frame):
         if not conts:
             self._draw_unpaired()
             return
-        partner, unpaired = nc_unpaired(conts)
+        partner, unpaired = nc_unpaired(conts, progress=lambda i, n: self._pulse())
         # контуры с «перемычкой» (CAM сшивает ими куски обточки) в пары не ставим:
         # прямой и обратный проход у них заведомо разной геометрии. Но если у
         # чистого контура такой сосед есть - пара найдена, не предупреждаем.
