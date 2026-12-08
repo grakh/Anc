@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.13'
+ver = 'Anctor V8.14'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -3244,7 +3244,14 @@ class ErrAnc(Frame):
         # чистого контура такой сосед есть - пара найдена, не предупреждаем.
         bridges = [k for k in unpaired if _nc_self_x(conts[k])]
         bsig = [(k, _nf_contour_sig(conts[k])) for k in bridges]
-        clean, n_bridge = [], len(bridges)
+        # Одноходовые операции (окна, вырезы): тот же контур в ТОМ ЖЕ направлении
+        # есть в другой программе папки - второй проход у них не предусмотрен.
+        by_bbox = {}
+        for k, c in conts.items():
+            s = _nf_contour_sig(c)
+            if s and c['ok']:
+                by_bbox.setdefault((s[0], tuple(round(v, 2) for v in s[1])), []).append(k)
+        clean, n_bridge, n_single = [], len(bridges), 0
         for k in unpaired:
             if k in set(bridges):
                 continue
@@ -3255,12 +3262,19 @@ class ErrAnc(Frame):
                     if bs and bs[0] != s[0] and max(abs(u - v) for u, v in zip(bs[1], s[1])) <= 0.3:
                         matched = True
                         break
+            if not matched and s:
+                twin = by_bbox.get((s[0], tuple(round(v, 2) for v in s[1])), [])
+                # одноходовая операция: та же кривая в том же направлении есть в
+                # другой программе и НИ У ОДНОЙ из копий нет обратного прохода
+                if any(t[0] != k[0] for t in twin) and not any(t in partner for t in twin):
+                    matched = True
+                    n_single += 1
             if not matched:
                 clean.append(k)
         self._unpaired = clean
-        skipped = len(conts) - len(partner) - len(unpaired) + n_bridge
+        skipped = len(conts) - len(partner) - len(unpaired) + n_bridge + n_single
         if skipped:
-            self.puts('Парная обточка: %d контуров не проверено (разрыв линии/перемычка/сложные)' % skipped, 4)
+            self.puts('Парная обточка: %d контуров не проверено (разрыв линии/перемычка/одноходовые/сложные)' % skipped, 4)
         if not clean:
             self.puts('Парная обточка: все контуры с парой (%d в %d файлах)' % (len(conts), files), 4)
             self._draw_unpaired()
