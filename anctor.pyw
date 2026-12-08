@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.10'
+ver = 'Anctor V8.12'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -977,7 +977,7 @@ def _nf_curve_gap(ca, cb):
 # расхождение пар до 30 мкм, а до соседнего ножа - 17 мм).
 PAIR_TOL = 0.10      # мм: допустимое расхождение пары
 PAIR_CELL = 0.5      # мм: ячейка индекса при быстром сравнении кривых
-PAIR_PTS = 160       # точек на контур при сравнении
+PAIR_PTS = 64        # точек на контур при сравнении
 
 
 def _nc_el_points(e, step):
@@ -1027,8 +1027,10 @@ def _nc_index(c):
     """{(gx, gy): [элементы]} - чтобы искать расстояние по соседним ячейкам."""
     idx = {}
     for e in c['els']:
-        for x, y in _nc_el_points(e, PAIR_CELL / 2.0):
-            idx.setdefault((int(math.floor(x / PAIR_CELL)), int(math.floor(y / PAIR_CELL))), []).append(e)
+        for x, y in _nc_el_points(e, PAIR_CELL):
+            lst = idx.setdefault((int(math.floor(x / PAIR_CELL)), int(math.floor(y / PAIR_CELL))), [])
+            if not lst or lst[-1] is not e:      # один элемент в ячейке - один раз
+                lst.append(e)
     return idx
 
 
@@ -1062,11 +1064,67 @@ def _nc_dir_gap(pts, idx, els, tol):
     return worst
 
 
+def _nc_gap_frac(pts, idx, els, tol):
+    """Доля точек, лежащих дальше tol от кривой (для контуров с «перемычкой»)."""
+    bad = 0
+    for px, py in pts:
+        d = _nc_dist(idx, els, px, py)
+        if d is None or d > tol:
+            bad += 1
+    return bad / float(len(pts) or 1)
+
+
+def _nc_self_x(c, step=0.3, cell=1.0):
+    """Контур сам себя пересекает (в нём есть прямая «перемычка» через карман).
+    Такие контуры в пары не ставим: CAM сшивает ими куски обточки, и геометрия
+    у прямого и обратного прохода получается разной."""
+    pts = []
+    for k, e in enumerate(c['els']):
+        for x, y in _nc_el_points(e, step):
+            pts.append((x, y))
+    if len(pts) < 6:
+        return False
+    grid = {}
+    for i in range(len(pts) - 1):
+        (x1, y1), (x2, y2) = pts[i], pts[i + 1]
+        for gx in range(int(min(x1, x2) // cell), int(max(x1, x2) // cell) + 1):
+            for gy in range(int(min(y1, y2) // cell), int(max(y1, y2) // cell) + 1):
+                grid.setdefault((gx, gy), []).append(i)
+
+    def cross(a, b, c_, d):
+        x1, y1 = a; x2, y2 = b; x3, y3 = c_; x4, y4 = d
+        den = (x2 - x1) * (y4 - y3) - (y2 - y1) * (x4 - x3)
+        if abs(den) < 1e-15:
+            return False
+        t = ((x3 - x1) * (y4 - y3) - (y3 - y1) * (x4 - x3)) / den
+        u = ((x3 - x1) * (y2 - y1) - (y3 - y1) * (x2 - x1)) / den
+        return -1e-9 <= t <= 1 + 1e-9 and -1e-9 <= u <= 1 + 1e-9
+
+    seen = set()
+    for cell_pts in grid.values():
+        n = len(cell_pts)
+        for a in range(n):
+            i = cell_pts[a]
+            for b in range(a + 1, n):
+                j = cell_pts[b]
+                if abs(j - i) <= 2:
+                    continue
+                key = (i, j) if i < j else (j, i)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if cross(pts[i], pts[i + 1], pts[j], pts[j + 1]):
+                    return True
+    return False
+
+
 def nc_unpaired(conts, tol=PAIR_TOL):
     """Контуры без парного прохода. conts: {(файл, №): контур}.
     Возвращает (partner, unpaired); ключи - как в conts.
     Парой считаются контуры с противоположной ориентацией, одинаковым габаритом
-    (±tol) и кривыми, лежащими друг на друге в пределах tol."""
+    (±tol) и кривыми, лежащими друг на друге в пределах tol. Если габарит совпал
+    точно, но часть точек уходит дальше (CAM сшил кусок обточки «перемычкой»),
+    пара всё равно признаётся: таких точек должно быть меньше 15%."""
     sig, pts, idx = {}, {}, {}
     for k, c in conts.items():
         s = _nf_contour_sig(c)
@@ -1083,15 +1141,20 @@ def nc_unpaired(conts, tol=PAIR_TOL):
             ob, bb, _ = sig[kb]
             if oa == ob:
                 continue
-            if max(abs(u - v) for u, v in zip(ba, bb)) > tol:
+            dbb = max(abs(u - v) for u, v in zip(ba, bb))
+            if dbb > tol:
                 continue
             g1 = _nc_dir_gap(pts[ka], idx[kb], conts[kb]['els'], tol)
-            if g1 is None:
-                continue
-            g2 = _nc_dir_gap(pts[kb], idx[ka], conts[ka]['els'], tol)
-            if g2 is None:
-                continue
-            cands.append((max(g1, g2), ka, kb))
+            if g1 is not None:
+                g2 = _nc_dir_gap(pts[kb], idx[ka], conts[ka]['els'], tol)
+                if g2 is not None:
+                    cands.append((max(g1, g2), ka, kb))
+                    continue
+            if dbb <= 0.02:               # та же кривая, но с «перемычкой»
+                f1 = _nc_gap_frac(pts[ka], idx[kb], conts[kb]['els'], tol)
+                f2 = _nc_gap_frac(pts[kb], idx[ka], conts[ka]['els'], tol)
+                if f1 <= 0.15 and f2 <= 0.15:
+                    cands.append((tol + max(f1, f2), ka, kb))
     cands.sort()
     used, partner = set(), {}
     for g, ka, kb in cands:                # жадно: сначала самые точные совпадения
@@ -3005,6 +3068,7 @@ class ErrAnc(Frame):
                 self.puts('Ошибка разбора контуров: %s' % e, 1)
             self.cached_paths[files]['pair_skip'] = (
                 not text_all or nc_is_3d(text_all) or nc_is_corner(fl, self.settings.get('fix_corner_mask', 'corner')))
+            self.cached_paths[files]['is3d'] = bool(text_all) and nc_is_3d(text_all)
             # --- разбор PART'ов для проверки лидов ---
             try:
                 lead_parts, lead_eq = parse_anc_parts(files)
@@ -3143,18 +3207,36 @@ class ErrAnc(Frame):
             self._draw_unpaired()
             return
         partner, unpaired = nc_unpaired(conts)
-        self._unpaired = unpaired
-        skipped = len(conts) - len(partner) - len(unpaired)
+        # контуры с «перемычкой» (CAM сшивает ими куски обточки) в пары не ставим:
+        # прямой и обратный проход у них заведомо разной геометрии. Но если у
+        # чистого контура такой сосед есть - пара найдена, не предупреждаем.
+        bridges = [k for k in unpaired if _nc_self_x(conts[k])]
+        bsig = [(k, _nf_contour_sig(conts[k])) for k in bridges]
+        clean, n_bridge = [], len(bridges)
+        for k in unpaired:
+            if k in set(bridges):
+                continue
+            s = _nf_contour_sig(conts[k])
+            matched = False
+            if s:
+                for bk, bs in bsig:
+                    if bs and bs[0] != s[0] and max(abs(u - v) for u, v in zip(bs[1], s[1])) <= 0.3:
+                        matched = True
+                        break
+            if not matched:
+                clean.append(k)
+        self._unpaired = clean
+        skipped = len(conts) - len(partner) - len(unpaired) + n_bridge
         if skipped:
-            self.puts('Парная обточка: %d контуров не проверено (незамкнутые/сложные)' % skipped, 4)
-        if not unpaired:
+            self.puts('Парная обточка: %d контуров не проверено (разрыв линии/перемычка/сложные)' % skipped, 4)
+        if not clean:
             self.puts('Парная обточка: все контуры с парой (%d в %d файлах)' % (len(conts), files), 4)
             self._draw_unpaired()
             return
         byf = {}
-        for f, ct in unpaired:
+        for f, ct in clean:
             byf.setdefault(f, []).append(ct)
-        self.puts('Парная обточка: БЕЗ ПАРЫ %d контуров в %d файлах - проверить в AlphaCAM' % (len(unpaired), len(byf)), 1)
+        self.puts('Парная обточка: БЕЗ ПАРЫ %d контуров в %d файлах - проверить в AlphaCAM' % (len(clean), len(byf)), 1)
         for f in sorted(byf):
             nums = sorted(byf[f])
             self.puts('  ! %s: %d (№ %s)' % (os.path.basename(f), len(nums),
@@ -3192,14 +3274,18 @@ class ErrAnc(Frame):
 
     # ---------- микроизломы ----------
     def check_kinks(self):
-        """Микроизломы: короткий кадр контура с переломом - станок делает петлю.
-        Проверяются все программы, включая 3D (Fix 3D не трогает)."""
+        """Микроизломы на 3D-углах: короткая дуга с переломом - станок делает петлю.
+        Проверяются ТОЛЬКО 3D-программы (ToolType = 1): в 2D-программах короткие
+        дуги у ножей - норма, их разбирает Fix, и подсветка там только мешает."""
         self._kinks = []
         if not self.settings.get('warn_kinks', 1):
+            self._draw_kinks()
             return
         conts = {}
         files = 0
         for f, data in self.cached_paths.items():
+            if not data.get('is3d'):
+                continue
             cc = data.get('conts') or {}
             if not cc:
                 continue
@@ -3208,11 +3294,11 @@ class ErrAnc(Frame):
                 conts[(f, ct)] = c
         if not conts:
             self._draw_kinks()
-            return
+            return                          # 3D-программ в папке нет - проверять нечего
         kinks = nc_micro_kinks(conts)
         self._kinks = kinks
         if not kinks:
-            self.puts('Микроизломы: не найдено (%d контуров в %d файлах)' % (len(conts), files), 4)
+            self.puts('Микроизломы: не найдено (3D-программ %d, контуров %d)' % (files, len(conts)), 4)
             self._draw_kinks()
             return
         byf = {}
