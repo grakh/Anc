@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.14'
+ver = 'Anctor V8.15'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -1177,7 +1177,9 @@ KINK_R_MAX = 1.0     # мм: радиус короткой дуги, ниже к
 KINK_L_MAX = 0.5     # мм: длина кадра
 KINK_ANG = 10.0      # градусы: перелом на стыке
 KINK_TINY = 0.05     # мм: кадр такой длины подозрителен всегда
-KINK_TURN = 90.0     # градусы: острый угол детали (поворот пути), где стойка разворачивается
+KINK_TURN = 90.0     # градусы: острый угол детали (для справки, не подсвечиваем)
+KINK_TANG_MIN = 0.05 # градусы: меньше - различие от округления координат
+KINK_TANG_MAX = 10.0 # градусы: больше - уже реальный угол детали
 
 
 def _nc_el_len(e):
@@ -1222,9 +1224,7 @@ def nc_micro_kinks(conts, r_max=KINK_R_MAX, l_max=KINK_L_MAX, kink=KINK_ANG):
 
 
 def nc_corners(conts, turn=KINK_TURN):
-    """Острые углы контура: поворот пути больше turn градусов.
-    На 3D-углах такой стык (например дуга R14 + линия, поворот 100°) - это
-    реальный угол детали, где стойка с коррекцией разворачивается петлёй."""
+    """Острые углы контура: поворот пути больше turn градусов."""
     out = []
     for key, c in conts.items():
         if not c['ok'] or len(c['els']) < 2:
@@ -1239,11 +1239,33 @@ def nc_corners(conts, turn=KINK_TURN):
     return out
 
 
+def nc_tangent_breaks(conts, lo=KINK_TANG_MIN, hi=KINK_TANG_MAX):
+    """Разрыв тангенциального перехода: стык двух дуг (или дуги и линии), где
+    касательные не совпадают на малый угол. На чертеже не видно, но стойка
+    сворачивает такой стык в петлю своим сглаживанием.
+    lo - ниже порога различие объясняется округлением координат (5 знаков),
+    hi - выше уже реальный угол детали."""
+    out = []
+    for key, c in conts.items():
+        if not c['ok'] or len(c['els']) < 2:
+            continue
+        els = c['els']
+        for k in range(len(els) - 1):
+            a, b = els[k], els[k + 1]
+            t = math.degrees(_nc_ang(_nf_el_tan(a, True), _nf_el_tan(b, False)))
+            if lo <= t <= hi:
+                out.append({'key': key, 'k': k, 'x': a['x1'], 'y': a['y1'], 'turn': t,
+                            'L1': _nc_el_len(a), 'L2': _nc_el_len(b),
+                            'R1': a['R'], 'R2': b['R']})
+    return out
+
+
 def nc_bad_angles(conts, turn=KINK_TURN):
-    """Всё, что подсвечиваем в 3D: микроизломы + острые углы (без дублей)."""
-    out = nc_micro_kinks(conts)
+    """Всё, что подсвечиваем в 3D: разрывы тангенциального перехода и микрокадры.
+    Острые углы детали (60...120°) - это её настоящие углы, их не подсвечиваем."""
+    out = [h for h in nc_micro_kinks(conts) if h.get('tiny')]
     seen = {(h['key'], round(h['x'], 2), round(h['y'], 2)) for h in out}
-    for h in nc_corners(conts, turn):
+    for h in nc_tangent_breaks(conts):
         k = (h['key'], round(h['x'], 2), round(h['y'], 2))
         if k in seen:
             continue
@@ -3350,18 +3372,20 @@ class ErrAnc(Frame):
         byf = {}
         for h in kinks:
             byf.setdefault(h['key'][0], []).append(h)
-        self.puts('Микроизломы и острые углы: %d мест в %d файлах - станок может дать петлю' % (len(kinks), len(byf)), 5)
+        self.puts('Разрывы касания (3D): %d мест в %d файлах - станок сглаживает и делает петлю'
+                  % (len(kinks), len(byf)), 5)
         for f in sorted(byf):
             items = sorted(byf[f], key=lambda h: -(h.get('turn') or h.get('brk') or 0))
             self.puts('  ! %s: %d' % (os.path.basename(f), len(items)), 1)
             for h in items[:12]:
                 if 'turn' in h:
-                    self.puts('     контур %d: (%.2f, %.2f) острый угол %.0f°, кадры %.2f/%.2f'
-                              % (h['key'][1], h['x'], h['y'], h['turn'], h['L1'], h['L2']), 0)
+                    r1 = ('R%.2f' % abs(float(h['R1']))) if h.get('R1') else 'лин'
+                    r2 = ('R%.2f' % abs(float(h['R2']))) if h.get('R2') else 'лин'
+                    self.puts('     контур %d: (%.2f, %.2f) разрыв касания %.2f° (%s → %s), кадры %.2f/%.2f'
+                              % (h['key'][1], h['x'], h['y'], h['turn'], r1, r2, h['L1'], h['L2']), 0)
                 else:
-                    what = ('дуга R%.2f' % h['r']) if h['r'] is not None else 'отрезок'
-                    self.puts('     контур %d: (%.2f, %.2f) %s длиной %.2f, перелом %.0f°'
-                              % (h['key'][1], h['x'], h['y'], what, h['L'], h['brk']), 0)
+                    self.puts('     контур %d: (%.2f, %.2f) микрокадр %.3f мм'
+                              % (h['key'][1], h['x'], h['y'], h['L']), 0)
             if len(items) > 12:
                 self.puts('     …и ещё %d' % (len(items) - 12), 0)
         self._draw_kinks()
