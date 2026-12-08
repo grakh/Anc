@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.15'
+ver = 'Anctor V8.16'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -1180,6 +1180,7 @@ KINK_TINY = 0.05     # мм: кадр такой длины подозрител
 KINK_TURN = 90.0     # градусы: острый угол детали (для справки, не подсвечиваем)
 KINK_TANG_MIN = 0.05 # градусы: меньше - различие от округления координат
 KINK_TANG_MAX = 10.0 # градусы: больше - уже реальный угол детали
+KINK_DOUBLE = 1.0    # мм: два контура начинаются ближе - в стык заложено два 3D-угла
 
 
 def _nc_el_len(e):
@@ -1261,16 +1262,41 @@ def nc_tangent_breaks(conts, lo=KINK_TANG_MIN, hi=KINK_TANG_MAX):
 
 
 def nc_bad_angles(conts, turn=KINK_TURN):
-    """Всё, что подсвечиваем в 3D: разрывы тангенциального перехода и микрокадры.
-    Острые углы детали (60...120°) - это её настоящие углы, их не подсвечиваем."""
-    out = [h for h in nc_micro_kinks(conts) if h.get('tiny')]
-    seen = {(h['key'], round(h['x'], 2), round(h['y'], 2)) for h in out}
-    for h in nc_tangent_breaks(conts):
-        k = (h['key'], round(h['x'], 2), round(h['y'], 2))
-        if k in seen:
+    """Что подсвечиваем в 3D: места, где в один стык заложено два угла (два контура
+    начинаются почти в одной точке). Разрывы касания и микрокадры считаются
+    отдельными функциями - на боевых программах их слишком много для подсветки."""
+    return nc_double_corners(conts)
+
+
+def nc_double_corners(conts, dist=KINK_DOUBLE):
+    """Места, где начинаются два разных контура ближе dist мм: в один стык
+    заложено два 3D-угла. Возвращает запись на пару (точка - середина)."""
+    pts = []
+    for key, c in conts.items():
+        if not c['ok'] or not c['els']:
             continue
-        seen.add(k)
-        out.append(h)
+        x, y = c['start']
+        pts.append((key, x, y))
+    pts.sort(key=lambda t: (round(t[1], 1), t[2]))
+    raw = []
+    for i in range(len(pts)):
+        ka, xa, ya = pts[i]
+        for j in range(i + 1, len(pts)):
+            kb, xb, yb = pts[j]
+            if abs(xa - xb) > dist:
+                break                       # точки отсортированы по X
+            if kb[0] != ka[0]:
+                continue                    # разные программы: один угол в черновой и чистовой - норма
+            d = math.hypot(xa - xb, ya - yb)
+            if d <= dist:
+                raw.append({'key': ka, 'key2': kb, 'x': (xa + xb) / 2.0, 'y': (ya + yb) / 2.0,
+                            'd': d, 'turn': 0.0, 'L1': 0.0, 'L2': 0.0})
+    # склейка пар, попавших в одно место
+    raw.sort(key=lambda h: h['d'])
+    out = []
+    for h in raw:
+        if all(math.hypot(h['x'] - o['x'], h['y'] - o['y']) > 0.5 for o in out):
+            out.append(h)
     return out
 
 
@@ -3372,13 +3398,16 @@ class ErrAnc(Frame):
         byf = {}
         for h in kinks:
             byf.setdefault(h['key'][0], []).append(h)
-        self.puts('Разрывы касания (3D): %d мест в %d файлах - станок сглаживает и делает петлю'
+        self.puts('Два 3D-угла в одной точке: %d мест в %d файлах - вторая фреза идёт по следу первой'
                   % (len(kinks), len(byf)), 5)
         for f in sorted(byf):
-            items = sorted(byf[f], key=lambda h: -(h.get('turn') or h.get('brk') or 0))
+            items = sorted(byf[f], key=lambda h: h.get('d', 0))
             self.puts('  ! %s: %d' % (os.path.basename(f), len(items)), 1)
             for h in items[:12]:
-                if 'turn' in h:
+                if 'key2' in h:
+                    self.puts('     контуры %d и %d: (%.2f, %.2f), между входами %.2f мм'
+                              % (h['key'][1], h['key2'][1], h['x'], h['y'], h['d']), 0)
+                elif 'turn' in h:
                     r1 = ('R%.2f' % abs(float(h['R1']))) if h.get('R1') else 'лин'
                     r2 = ('R%.2f' % abs(float(h['R2']))) if h.get('R2') else 'лин'
                     self.puts('     контур %d: (%.2f, %.2f) разрыв касания %.2f° (%s → %s), кадры %.2f/%.2f'
