@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.9'
+ver = 'Anctor V8.10'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -604,6 +604,7 @@ SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'anctor
 DEFAULT_SETTINGS = {'poll_count': 10, 'poll_interval': 5, 'auto_collisions': 0, 'auto_fix': 0,
                     'fix_backup': 1,
                     'warn_pairs': 1,     # предупреждать: контур без парной обточки (второй проход)
+                    'warn_kinks': 1,     # предупреждать: микроизлом (короткий кадр с переломом)
                     # Fix G-code: ОДНО значение R_min на всю папку (одинаковая геометрия у всех программ)
                     'fix_dtip': 0.15,    # макс. превышение площадки (Tool-R) над номиналом, мм
                     'fix_ang': 90,       # макс. угол заточки, ° (если в программе меньше - берётся этот)
@@ -1099,6 +1100,61 @@ def nc_unpaired(conts, tol=PAIR_TOL):
         used |= {ka, kb}
         partner[ka], partner[kb] = kb, ka
     return partner, [k for k in keys if k not in used]
+
+
+# ============================================================
+# === МИКРОИЗЛОМЫ: короткий элемент с переломом ===
+# ============================================================
+# На 3D-углах CAM вставляет в угол дугу в доли миллиметра (R0.6...0.7) и
+# стыкует её с соседями с переломом в десятки градусов. На чертеже этого не
+# видно, а стойка на таком кадре с коррекцией разворачивается петлёй - на
+# детали остаётся узел. Ищем кадры короче l_max, у которых перелом на любом
+# стыке больше kink_deg; дуги дополнительно ограничены радиусом r_max.
+KINK_R_MAX = 1.0     # мм: радиус короткой дуги, ниже которого она подозрительна
+KINK_L_MAX = 0.5     # мм: длина кадра
+KINK_ANG = 10.0      # градусы: перелом на стыке
+KINK_TINY = 0.05     # мм: кадр такой длины подозрителен всегда
+
+
+def _nc_el_len(e):
+    """Длина элемента контура (для дуги - по радиусу и углу)."""
+    d = math.hypot(e['x1'] - e['x0'], e['y1'] - e['y0'])
+    if e['mode'] == 1 or e['R'] is None:
+        return d
+    R = abs(float(e['R']))
+    if R <= 0 or d > 2 * R:
+        return d
+    return 2 * R * math.asin(min(1.0, d / (2 * R)))
+
+
+def _nc_ang(a, b):
+    return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
+
+
+def nc_micro_kinks(conts, r_max=KINK_R_MAX, l_max=KINK_L_MAX, kink=KINK_ANG):
+    """Микроизломы контуров. conts: {(файл, №): контур}.
+    Возвращает [{'key', 'k', 'x', 'y', 'r', 'L', 'brk'}] - по записи на кадр."""
+    out = []
+    for key, c in conts.items():
+        if not c['ok'] or not c['els']:
+            continue
+        els = c['els']
+        for k, e in enumerate(els):
+            L = _nc_el_len(e)
+            brk = 0.0
+            if k > 0:
+                brk = max(brk, _nc_ang(_nf_el_tan(els[k - 1], True), _nf_el_tan(e, False)))
+            if k + 1 < len(els):
+                brk = max(brk, _nc_ang(_nf_el_tan(e, True), _nf_el_tan(els[k + 1], False)))
+            R = abs(float(e['R'])) if (e['mode'] in (2, 3) and e['R']) else None
+            tiny = L < KINK_TINY
+            # короткий отрезок с переломом - это обычный острый угол; подозрительна
+            # короткая ДУГА малого радиуса (CAM вставил её в угол) или совсем микрокадр
+            bad = tiny or ((R is not None and R < r_max) and L < l_max and math.degrees(brk) > kink)
+            if bad:
+                out.append({'key': key, 'k': k, 'x': e['x0'], 'y': e['y0'],
+                            'r': R, 'L': L, 'brk': math.degrees(brk), 'tiny': tiny})
+    return out
 
 
 def _nf_rebuild_one(part, canon, tol=0.001):
@@ -2404,6 +2460,7 @@ class ErrAnc(Frame):
         self.file_vars = {}
         self.cached_paths = {}
         self._unpaired = []         # контуры без парной обточки (для отрисовки)
+        self._kinks = []            # микроизломы (для отрисовки)
         self.equidistant = 0.85
         self.settings = load_settings()
         self._poll_job = None       # id таймера after()
@@ -2991,6 +3048,7 @@ class ErrAnc(Frame):
 
         self.redraw_plots()
         self.check_pairs()
+        self.check_kinks()
         self.entr.focus()
         if mark and not from_dialog and self.settings.get('auto_collisions'):
             self.update_idletasks()
@@ -3008,6 +3066,7 @@ class ErrAnc(Frame):
         self.plot_canvas.delete("path")
         self.plot_canvas.delete("intersection")
         self.plot_canvas.delete("unpaired")
+        self.plot_canvas.delete("kink")
 
         self._view = [1.0, 0.0, 0.0]
         if not self.cached_paths or self.g_min_x == float('inf'): return
@@ -3060,6 +3119,7 @@ class ErrAnc(Frame):
 
         self.plot_canvas.configure(scrollregion=self.plot_canvas.bbox('all'))
         self._draw_unpaired()
+        self._draw_kinks()
 
     # ---------- парная обточка ----------
     def check_pairs(self):
@@ -3080,6 +3140,7 @@ class ErrAnc(Frame):
             for ct, c in cc.items():
                 conts[(f, ct)] = c
         if not conts:
+            self._draw_unpaired()
             return
         partner, unpaired = nc_unpaired(conts)
         self._unpaired = unpaired
@@ -3088,6 +3149,7 @@ class ErrAnc(Frame):
             self.puts('Парная обточка: %d контуров не проверено (незамкнутые/сложные)' % skipped, 4)
         if not unpaired:
             self.puts('Парная обточка: все контуры с парой (%d в %d файлах)' % (len(conts), files), 4)
+            self._draw_unpaired()
             return
         byf = {}
         for f, ct in unpaired:
@@ -3113,9 +3175,6 @@ class ErrAnc(Frame):
             return pad + (x - self.g_min_x) * scale, h - pad - (y - self.g_min_y) * scale
 
         for f, ct in self._unpaired:
-            var = self.file_vars.get(f)
-            if var is not None and not var.get():
-                continue
             c = (self.cached_paths.get(f) or {}).get('conts', {}).get(ct)
             if not c:
                 continue
@@ -3130,6 +3189,66 @@ class ErrAnc(Frame):
             sx, sy = to_screen(c['start'][0], c['start'][1])
             self.plot_canvas.create_text(sx, sy - 10, text='без пары №%d' % ct, fill='#CC0000',
                                          font=("Calibri", 8, "bold"), tags='unpaired')
+
+    # ---------- микроизломы ----------
+    def check_kinks(self):
+        """Микроизломы: короткий кадр контура с переломом - станок делает петлю.
+        Проверяются все программы, включая 3D (Fix 3D не трогает)."""
+        self._kinks = []
+        if not self.settings.get('warn_kinks', 1):
+            return
+        conts = {}
+        files = 0
+        for f, data in self.cached_paths.items():
+            cc = data.get('conts') or {}
+            if not cc:
+                continue
+            files += 1
+            for ct, c in cc.items():
+                conts[(f, ct)] = c
+        if not conts:
+            self._draw_kinks()
+            return
+        kinks = nc_micro_kinks(conts)
+        self._kinks = kinks
+        if not kinks:
+            self.puts('Микроизломы: не найдено (%d контуров в %d файлах)' % (len(conts), files), 4)
+            self._draw_kinks()
+            return
+        byf = {}
+        for h in kinks:
+            byf.setdefault(h['key'][0], []).append(h)
+        self.puts('Микроизломы: %d мест в %d файлах - короткий кадр с переломом, станок может дать петлю'
+                  % (len(kinks), len(byf)), 5)
+        for f in sorted(byf):
+            items = sorted(byf[f], key=lambda h: -h['brk'])
+            self.puts('  ! %s: %d' % (os.path.basename(f), len(items)), 1)
+            for h in items[:12]:
+                what = ('дуга R%.2f' % h['r']) if h['r'] is not None else 'отрезок'
+                self.puts('     контур %d: (%.2f, %.2f) %s длиной %.2f, перелом %.0f°'
+                          % (h['key'][1], h['x'], h['y'], what, h['L'], h['brk']), 0)
+            if len(items) > 12:
+                self.puts('     …и ещё %d' % (len(items) - 12), 0)
+        self._draw_kinks()
+
+    def _draw_kinks(self):
+        """Микроизломы - оранжевыми кружками поверх путей."""
+        self.plot_canvas.delete('kink')
+        if not self._kinks or self.g_min_x == float('inf'):
+            return
+        w, h, pad = 750, 550, 40
+        dx = (self.g_max_x - self.g_min_x) or 1
+        dy = (self.g_max_y - self.g_min_y) or 1
+        scale = min((w - 2 * pad) / dx, (h - 2 * pad) / dy)
+        for hk in self._kinks:
+            f = hk['key'][0]
+            sx = pad + (hk['x'] - self.g_min_x) * scale
+            sy = h - pad - (hk['y'] - self.g_min_y) * scale
+            r = 9
+            self.plot_canvas.create_oval(sx - r, sy - r, sx + r, sy + r,
+                                         outline='#FF7A00', width=2, tags='kink')
+            self.plot_canvas.create_line(sx - r - 3, sy, sx + r + 3, sy, fill='#FF7A00', tags='kink')
+            self.plot_canvas.create_line(sx, sy - r - 3, sx, sy + r + 3, fill='#FF7A00', tags='kink')
 
     def check_intersections(self, only=None):
         self._busy = True
@@ -3265,6 +3384,7 @@ class ErrAnc(Frame):
         self.stop_watch()
         self.help()
         self._unpaired = []
+        self._kinks = []
         self.entr.delete(0, 'end')
         self.repl.delete(0, 'end')
         if hasattr(self, 'plot_canvas'): self.plot_canvas.delete("all")
@@ -3379,6 +3499,9 @@ class ErrAnc(Frame):
                     variable=afix_var).pack(anchor=W)
         Checkbutton(fa, text='Проверять парную обточку (второй проход контура)',
                     variable=wpar_var).pack(anchor=W)
+        wkin_var = IntVar(value=1 if self.settings.get('warn_kinks', 1) else 0)
+        Checkbutton(fa, text='Подсвечивать микроизломы (короткий кадр с переломом)',
+                    variable=wkin_var).pack(anchor=W)
         fxh = Frame(win); fxh.grid(row=5, column=0, columnspan=2, sticky=W, padx=10, pady=(8, 0))
         Label(fxh, text='Fix G-code', font=("Calibri", 10, "bold")).pack(side=LEFT)
         frad_var = IntVar(value=1 if self.settings.get('fix_radius', 1) else 0)
@@ -3428,6 +3551,7 @@ class ErrAnc(Frame):
             self.settings['auto_collisions'] = auto_var.get()
             self.settings['auto_fix'] = afix_var.get()
             self.settings['warn_pairs'] = wpar_var.get()
+            self.settings['warn_kinks'] = wkin_var.get()
             self.settings.update(fixv)
             self.settings['fix_corner_mask'] = corner_e.get().strip()
             self.settings['fix_backup'] = bak_var.get()
