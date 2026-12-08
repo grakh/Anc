@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.20'
+ver = 'Anctor V8.21'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -3018,11 +3018,8 @@ class ErrAnc(Frame):
         self.cached_paths = {}
         self.g_min_x, self.g_max_x = float('inf'), float('-inf')
         self.g_min_y, self.g_max_y = float('inf'), float('-inf')
-        # прогресс чтения папки: большой файл читается несколько секунд,
-        # без движения полоски кажется, что программа висит
         _n_files = max(len(allanc), 1)
-        self.progress.config(mode='indeterminate')
-        self.progress.start(15)
+        self.progress.config(mode='determinate', maximum=100, value=0)
         self.update_idletasks()
         for _fi, files in enumerate(allanc, 1):
             self.lbl.config(text='Чтение %d/%d: %s' % (_fi, _n_files, os.path.basename(files)))
@@ -3053,7 +3050,6 @@ class ErrAnc(Frame):
                 with open(files, 'r', encoding='utf-8', errors='ignore') as f:
                     text_all = f.read()          # нужен и для проверки парной обточки
                 for _ln, line in enumerate(text_all.splitlines()):
-                    if _ln % 2000 == 0:
                         self._pulse()
                         g_match = re.search(r'\bG0*([0-3])\b', line, re.IGNORECASE)
                         if g_match:
@@ -3235,23 +3231,19 @@ class ErrAnc(Frame):
                 self.puts('Нет точек для сверления', 3)
             self.puts('-'*30)
             self.puts()
-            self._pulse()
 
         self.puts(f'Радиус инструмента (эквидистанта) = {self.equidistant}', 4)
         self.puts('='*30)
 
-        # отрисовка и проверки - показываем, что работа идёт (полоска бежит),
-        # затем сразу сбрасываем её: она общая с проверкой столкновений и Fix
         self.lbl.config(text='Отрисовка путей...')
         self.update_idletasks()
         try:
             self.redraw_plots()
-            self.lbl.config(text='Проверка парной обточки и углов...')
+            self.lbl.config(text='Парная обточка и углы...')
             self.update_idletasks()
             self.check_pairs()
             self.check_kinks()
         finally:
-            self.progress.stop()
             self.progress.config(mode='determinate', value=0, maximum=1)
             self.lbl.config(text=tDir)
             self.update_idletasks()
@@ -3330,12 +3322,15 @@ class ErrAnc(Frame):
 
     # ---------- парная обточка ----------
     def _pulse(self):
-        """Дать Tk перерисовать прогресс во время длинной операции (не чаще 6 раз в секунду)."""
+        """Показать, что работа идёт: сдвинуть полоску и перерисовать её.
+        Только update_idletasks - update() здесь нельзя: он запускает события
+        (перерисовку, нажатия), отрисовка путей затирается и чтение падает."""
         now = time.time()
-        if now - getattr(self, '_pulse_t', 0.0) > 0.15:
+        if now - getattr(self, '_pulse_t', 0.0) > 0.12:
             self._pulse_t = now
             try:
-                self.update()
+                self.progress.step(3)
+                self.update_idletasks()
             except Exception:
                 pass
 
