@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.17'
+ver = 'Anctor V8.18'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -1183,6 +1183,8 @@ KINK_TANG_MAX = 10.0 # градусы: больше - уже реальный у
 KINK_DOUBLE = 1.0    # мм: два контура начинаются ближе - в стык заложено два 3D-угла
 KINK_CORNER = 60.0   # градусы: поворот на стыке, который считаем углом детали
 KINK_ARC = 10.0      # градусы: дуга в проходе, после которой угол даёт петлю
+KINK_COR_MIN = 85.0  # градусы: окно углов детали, где появляется петля (замеры технолога)
+KINK_COR_MAX = 100.0 # градусы: у пологих (75°) и крутых (110°) углов петли не было
 
 
 def _nc_el_len(e):
@@ -1283,7 +1285,7 @@ def nc_bad_angles(conts, turn=KINK_TURN):
         for k in range(len(els) - 1):
             a, b = els[k], els[k + 1]
             t = math.degrees(_nc_ang(_nf_el_tan(a, True), _nf_el_tan(b, False)))
-            if t > KINK_CORNER and (best is None or t > best[0]):
+            if KINK_COR_MIN <= t <= KINK_COR_MAX and (best is None or t > best[0]):
                 best = (t, a, b)
         if best is None:
             continue
