@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.16'
+ver = 'Anctor V8.17'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -1181,6 +1181,8 @@ KINK_TURN = 90.0     # градусы: острый угол детали (дл�
 KINK_TANG_MIN = 0.05 # градусы: меньше - различие от округления координат
 KINK_TANG_MAX = 10.0 # градусы: больше - уже реальный угол детали
 KINK_DOUBLE = 1.0    # мм: два контура начинаются ближе - в стык заложено два 3D-угла
+KINK_CORNER = 60.0   # градусы: поворот на стыке, который считаем углом детали
+KINK_ARC = 10.0      # градусы: дуга в проходе, после которой угол даёт петлю
 
 
 def _nc_el_len(e):
@@ -1262,10 +1264,40 @@ def nc_tangent_breaks(conts, lo=KINK_TANG_MIN, hi=KINK_TANG_MAX):
 
 
 def nc_bad_angles(conts, turn=KINK_TURN):
-    """Что подсвечиваем в 3D: места, где в один стык заложено два угла (два контура
-    начинаются почти в одной точке). Разрывы касания и микрокадры считаются
-    отдельными функциями - на боевых программах их слишком много для подсветки."""
-    return nc_double_corners(conts)
+    """Что подсвечиваем в 3D: угол детали, в проходе которого есть крутая дуга.
+    Проверено на замерах технолога: у мест с петлёй в проходе дуга поворачивает
+    на 11...31°, у чистых мест - не больше 8°. Смысл: фреза уже идёт по дуге и
+    почти сразу должна развернуться на 90° - сглаживание стойки делает петлю.
+    Ровный угол (дуга 5...8° на большом радиусе) станок проходит без петли."""
+    out = []
+    for key, c in conts.items():
+        if not c['ok'] or len(c['els']) < 2:
+            continue
+        els = c['els']
+        sw = 0.0
+        for e in els:
+            sw = max(sw, abs(_nc_el_sweep(e)))
+        if sw < KINK_ARC:
+            continue
+        best = None
+        for k in range(len(els) - 1):
+            a, b = els[k], els[k + 1]
+            t = math.degrees(_nc_ang(_nf_el_tan(a, True), _nf_el_tan(b, False)))
+            if t > KINK_CORNER and (best is None or t > best[0]):
+                best = (t, a, b)
+        if best is None:
+            continue
+        t, a, b = best
+        out.append({'key': key, 'x': a['x1'], 'y': a['y1'], 'kind': 'steep',
+                    'turn': t, 'sweep': sw,
+                    'R1': a['R'], 'R2': b['R'],
+                    'L1': _nc_el_len(a), 'L2': _nc_el_len(b)})
+    return out
+
+
+def _nc_el_sweep(e):
+    """На сколько градусов поворачивает сам элемент (для дуги - её угол)."""
+    return math.degrees((_nf_el_tan(e, True) - _nf_el_tan(e, False) + math.pi) % (2 * math.pi) - math.pi)
 
 
 def nc_double_corners(conts, dist=KINK_DOUBLE):
@@ -3398,13 +3430,18 @@ class ErrAnc(Frame):
         byf = {}
         for h in kinks:
             byf.setdefault(h['key'][0], []).append(h)
-        self.puts('Два 3D-угла в одной точке: %d мест в %d файлах - вторая фреза идёт по следу первой'
+        self.puts('Углы с крутой дугой (3D): %d мест в %d файлах - станок сглаживает и делает петлю'
                   % (len(kinks), len(byf)), 5)
         for f in sorted(byf):
-            items = sorted(byf[f], key=lambda h: h.get('d', 0))
+            items = sorted(byf[f], key=lambda h: -(h.get('sweep') or h.get('turn') or 0))
             self.puts('  ! %s: %d' % (os.path.basename(f), len(items)), 1)
             for h in items[:12]:
-                if 'key2' in h:
+                if h.get('kind') == 'steep':
+                    r1 = ('R%.2f' % abs(float(h['R1']))) if h.get('R1') else 'лин'
+                    r2 = ('R%.2f' % abs(float(h['R2']))) if h.get('R2') else 'лин'
+                    self.puts('     контур %d: (%.2f, %.2f) угол %.0f°, дуга в проходе %.1f° (%s → %s)'
+                              % (h['key'][1], h['x'], h['y'], h['turn'], h['sweep'], r1, r2), 0)
+                elif 'key2' in h:
                     self.puts('     контуры %d и %d: (%.2f, %.2f), между входами %.2f мм'
                               % (h['key'][1], h['key2'][1], h['x'], h['y'], h['d']), 0)
                 elif 'turn' in h:
