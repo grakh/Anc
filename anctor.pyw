@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.21'
+ver = 'Anctor V8.22'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -604,7 +604,7 @@ SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'anctor
 DEFAULT_SETTINGS = {'poll_count': 10, 'poll_interval': 5, 'auto_collisions': 0, 'auto_fix': 0,
                     'fix_backup': 1,
                     'warn_pairs': 1,     # предупреждать: контур без парной обточки (второй проход)
-                    'warn_kinks': 1,     # предупреждать: микроизлом (короткий кадр с переломом)
+                    'warn_kinks': 0,     # подсветка углов (по умолчанию выкл: петля зависит от станка)
                     # Fix G-code: ОДНО значение R_min на всю папку (одинаковая геометрия у всех программ)
                     'fix_dtip': 0.15,    # макс. превышение площадки (Tool-R) над номиналом, мм
                     'fix_ang': 90,       # макс. угол заточки, ° (если в программе меньше - берётся этот)
@@ -2631,6 +2631,153 @@ def nc_fix_text(text, dtip=0.15, ang_max=90, safety=0.03, min_len=NF_MIN_LEN, mi
         out.extend(ins_after.get(i, ()))
     return ('\r\n' if crlf else '\n').join(out), log, (n_arc, n_micro, maxdev)
 
+
+# ============================================================
+# === ЛЕЧЕНИЕ 3D-УГЛОВ: острый стык -> касательная дуга ===
+# ============================================================
+# Станок строит компенсацию по реальному инструменту (пятка 0.20...0.25 мм) и
+# на остром стыке сворачивает путь петлёй. Если заменить стык касательной дугой
+# радиусом не меньше пятки, петле неоткуда взяться при любом сглаживании.
+TREAT_R = 0.25          # радиус скругления, мм (пятка инструмента)
+TREAT_TURN = 60.0       # скругляем стыки с поворотом больше этого
+TREAT_DIR = '_orig_3d'  # подпапка с оригиналами
+
+
+def _tr_center(e):
+    R = abs(float(e['R']))
+    dx, dy = e['x1'] - e['x0'], e['y1'] - e['y0']
+    d = math.hypot(dx, dy)
+    if d < 1e-12 or d > 2 * R + 1e-9:
+        return None
+    h = math.sqrt(max(R * R - d * d / 4.0, 0.0))
+    sg = -1 if e['mode'] == 2 else 1
+    return ((e['x0'] + e['x1']) / 2 + sg * (-dy) / d * h,
+            (e['y0'] + e['y1']) / 2 + sg * dx / d * h, R)
+
+
+def _tr_offset(e, r, side):
+    """Эквидистанта кадра (side +1 вправо, -1 влево) - как offset_of в Fix."""
+    if e['mode'] == 1 or not e['R']:
+        dx, dy = e['x1'] - e['x0'], e['y1'] - e['y0']
+        L = math.hypot(dx, dy)
+        if L < 1e-12:
+            return None
+        nx, ny = dy / L * side, -dx / L * side
+        return ('L', (e['x0'] + nx * r, e['y0'] + ny * r), (dx / L, dy / L))
+    c = _tr_center(e)
+    if c is None:
+        return None
+    cx, cy, R = c
+    inside = (e['mode'] == 2 and side > 0) or (e['mode'] == 3 and side < 0)
+    rr = R - r if inside else R + r
+    return ('C', (cx, cy), rr) if rr > 1e-9 else None
+
+
+def _tr_intersect(o1, o2):
+    res = []
+    if o1[0] == 'L' and o2[0] == 'L':
+        (p, d), (q, f) = (o1[1], o1[2]), (o2[1], o2[2])
+        den = d[0] * f[1] - d[1] * f[0]
+        if abs(den) > 1e-12:
+            t = ((q[0] - p[0]) * f[1] - (q[1] - p[1]) * f[0]) / den
+            res.append((p[0] + d[0] * t, p[1] + d[1] * t))
+        return res
+    if o1[0] == 'C' and o2[0] == 'L':
+        o1, o2 = o2, o1
+    if o1[0] == 'L':
+        (p, d), (c, r) = (o1[1], o1[2]), (o2[1], o2[2])
+        fx, fy = p[0] - c[0], p[1] - c[1]
+        bq = fx * d[0] + fy * d[1]
+        cq = fx * fx + fy * fy - r * r
+        disc = bq * bq - cq
+        if disc >= 0:
+            for sg in (-1, 1):
+                t = -bq + sg * math.sqrt(disc)
+                res.append((p[0] + d[0] * t, p[1] + d[1] * t))
+        return res
+    (c1, r1), (c2, r2) = (o1[1], o1[2]), (o2[1], o2[2])
+    dx, dy = c2[0] - c1[0], c2[1] - c1[1]
+    d = math.hypot(dx, dy)
+    if d < 1e-12 or d > r1 + r2 or d < abs(r1 - r2):
+        return res
+    a = (r1 * r1 - r2 * r2 + d * d) / (2 * d)
+    h = math.sqrt(max(r1 * r1 - a * a, 0.0))
+    mx, my = c1[0] + a * dx / d, c1[1] + a * dy / d
+    res += [(mx + h * dy / d, my - h * dx / d), (mx - h * dy / d, my + h * dx / d)]
+    return res
+
+
+def _tr_foot(e, side, C, r):
+    if e['mode'] == 1:
+        dx, dy = e['x1'] - e['x0'], e['y1'] - e['y0']
+        L = math.hypot(dx, dy)
+        return (C[0] - dy / L * side * r, C[1] + dx / L * side * r)
+    cx, cy, R = _tr_center(e)
+    v = math.hypot(C[0] - cx, C[1] - cy)
+    return (cx + (C[0] - cx) / v * R, cy + (C[1] - cy) / v * R)
+
+
+def _tr_fillet(a, b, r=TREAT_R):
+    """Касательная дуга на стыке a->b: (T1, T2, влево?) или None."""
+    raw = (_nf_el_tan(b, False) - _nf_el_tan(a, True) + math.pi) % (2 * math.pi) - math.pi
+    if abs(math.degrees(raw)) < TREAT_TURN:
+        return None
+    side = -1 if raw > 0 else 1
+    o1, o2 = _tr_offset(a, r, side), _tr_offset(b, r, side)
+    if not o1 or not o2:
+        return None
+    pts = _tr_intersect(o1, o2)
+    if not pts:
+        return None
+    vx, vy = a['x1'], a['y1']
+    C = min(pts, key=lambda p: math.hypot(p[0] - vx, p[1] - vy))
+    if math.hypot(C[0] - vx, C[1] - vy) > 3 * r:
+        return None
+    T1, T2 = _tr_foot(a, side, C, r), _tr_foot(b, side, C, r)
+    if math.hypot(T1[0] - vx, T1[1] - vy) > 3 * r or math.hypot(T2[0] - vx, T2[1] - vy) > 3 * r:
+        return None
+    return T1, T2, raw > 0
+
+
+def nc_round_corners_3d(text, r=TREAT_R):
+    """Заменить острые стыки контуров касательными дугами r.
+    Возвращает (новый текст или None, журнал, сколько углов скруглено)."""
+    crlf = '\r\n' in text
+    lines = text.replace('\r\n', '\n').split('\n')
+    conts = nc_contours(text)
+    edits, ins, log = {}, {}, []
+    n = 0
+    for ct, v in conts.items():
+        if not v['ok'] or len(v['els']) < 2:
+            continue
+        els = v['els']
+        for k in range(len(els) - 1):
+            res = _tr_fillet(els[k], els[k + 1], r)
+            if not res:
+                continue
+            T1, T2, left = res
+            ea, eb = els[k], els[k + 1]
+            nnum, code, comment = _nf_split(lines[ea['i']])
+            code2 = re.sub(r'X-?\d*\.?\d+', 'X' + _nf_fmt(T1[0]), code, count=1)
+            code2 = re.sub(r'Y-?\d*\.?\d+', 'Y' + _nf_fmt(T1[1]), code2, count=1)
+            edits[ea['i']] = nnum + code2 + comment
+            arc = 'G%d X%s Y%s R%s ;3Dfix' % (3 if left else 2, _nf_fmt(T2[0]), _nf_fmt(T2[1]), _nf_fmt(r))
+            ins.setdefault(eb['i'], []).append(arc)
+            bn, bcode, bcm = _nf_split(edits.get(eb['i'], lines[eb['i']]))
+            if not re.search(r'\bG\d', bcode):
+                edits[eb['i']] = bn + 'G%d ' % eb['mode'] + bcode.lstrip() + bcm
+            n += 1
+            log.append('  контур %d: стык %d/%d -> дуга R%.2f' % (ct, k + 1, k + 2, r))
+    if not n:
+        return None, log, 0
+    out = []
+    for i, l in enumerate(lines):
+        if i in ins:
+            out.extend(ins[i])
+        out.append(edits.get(i, l))
+    return ('\r\n' if crlf else '\n').join(out), log, n
+
+
 # ============================================================
 # === ГЛАВНЫЙ КЛАСС ===
 # ============================================================
@@ -2697,6 +2844,8 @@ class ErrAnc(Frame):
         # коррекция G-кода (Cornering / Corner peaks) для всей папки NC
         self.fix_btn = Button(f_inp, text='⚒ Fix G-code', fg='darkgreen', command=self.fix_gcode)
         self.fix_btn.pack(side=RIGHT, padx=2)
+        self.treat_btn = Button(f_inp, text='3D углы', fg='darkblue', command=self.treat_3d)
+        self.treat_btn.pack(side=RIGHT, padx=2)
         # статус опроса и кнопка остановки — рядом с настройками
         self.watch_lbl = Label(f_inp, text='', fg='blue', font=("Calibri", 9))
         self.watch_lbl.pack(side=RIGHT, padx=4)
@@ -4170,6 +4319,89 @@ class ErrAnc(Frame):
             self._poll_snap = dir_snapshot(d)   # свои правки не считаем изменением папки
         if not auto:
             self.text.see(END)
+        return d
+
+    # ---------- лечение 3D-углов ----------
+    def treat_3d(self, d=None, auto=False):
+        """Скруглить острые стыки в 3D-программах касательной дугой R=TREAT_R.
+        Оригиналы - в подпапку _orig_3d. Проверять на станке."""
+        def note(text, err=True):
+            if auto:
+                self.settext('3D углы: ' + text.replace('\n', ' '), 5 if err else 4)
+            elif err:
+                showerror('3D углы', text)
+            else:
+                showinfo('3D углы', text)
+        if self._busy:
+            note('Дождитесь окончания текущей проверки.', False)
+            return
+        if d is None:
+            d = self._fix_target_dir()
+        if not d:
+            return
+        try:
+            names = sorted(n for n in os.listdir(d)
+                           if n.lower().endswith('.anc') and os.path.isfile(os.path.join(d, n)))
+        except OSError as e:
+            note('Нет доступа к папке:\n%s\n%s' % (d, e))
+            return
+        plan, n_3d = [], 0
+        for name in names:
+            path = os.path.join(d, name)
+            try:
+                with open(path, 'rb') as f:
+                    txt = f.read().decode('latin-1')
+            except OSError as e:
+                note('Не прочитать файл:\n%s\n%s' % (path, e))
+                return
+            if not nc_is_3d(txt):
+                continue
+            n_3d += 1
+            nt, log, n = nc_round_corners_3d(txt)
+            if n:
+                plan.append((path, name, txt, nt, log, n))
+        if not n_3d:
+            note('В папке нет 3D-программ (ToolType = 1):\n' + d)
+            return
+        if not plan:
+            note('В 3D-программах нет острых стыков (порог %.0f°).' % TREAT_TURN, False)
+            return
+        total = sum(x[5] for x in plan)
+        msg = ('Папка:\n%s\n\n3D-программ: %d\nСкруглить углов: %d (R%.2f)\n'
+               'Оригиналы: %s\n\nВыполнить?' % (d, n_3d, total, TREAT_R, TREAT_DIR))
+        if not auto and not self.question('3D углы', msg):
+            return
+        bdir = os.path.join(d, TREAT_DIR)
+        ok_files, ok_corners, errs = 0, 0, 0
+        self._busy = True
+        self.settext('=== 3D углы: %s ===' % d, 4)
+        try:
+            for path, name, txt, nt, log, n in plan:
+                try:
+                    bpath = os.path.join(bdir, name)
+                    if not os.path.isfile(bpath):
+                        os.makedirs(bdir, exist_ok=True)
+                        with open(bpath, 'wb') as f:
+                            f.write(txt.encode('latin-1'))
+                    tmp = path + '.3dtmp'
+                    with open(tmp, 'wb') as f:
+                        f.write(nt.encode('latin-1'))
+                    os.replace(tmp, path)
+                    ok_files += 1
+                    ok_corners += n
+                    self.settext('%s: скруглено углов %d' % (name, n), 4)
+                    for l in log[:5]:
+                        self.settext(l, 0)
+                except Exception as e:
+                    errs += 1
+                    self.settext('%s: ОШИБКА %s' % (name, e), 5)
+        finally:
+            self._busy = False
+        self.settext('ИТОГО: файлов %d, углов %d, ошибок %d (оригиналы в %s)'
+                     % (ok_files, ok_corners, errs, TREAT_DIR), 4)
+        self.text.see(END)
+        if self._poll_job is not None and self.cur_dirs and self.cur_dirs[0] == d:
+            self._poll_snap = dir_snapshot(d)
         return d
 
     def open_order_dir(self):
