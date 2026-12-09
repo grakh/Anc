@@ -2844,8 +2844,10 @@ class ErrAnc(Frame):
         # коррекция G-кода (Cornering / Corner peaks) для всей папки NC
         self.fix_btn = Button(f_inp, text='⚒ Fix G-code', fg='darkgreen', command=self.fix_gcode)
         self.fix_btn.pack(side=RIGHT, padx=2)
+        # Кнопка «3D углы» отключена: скругление убирает заход в угол.
+        # Включить, когда будет согласовано, что именно менять при остром угле.
         self.treat_btn = Button(f_inp, text='3D углы', fg='darkblue', command=self.treat_3d)
-        self.treat_btn.pack(side=RIGHT, padx=2)
+        self.treat_btn.config(state=DISABLED)
         # статус опроса и кнопка остановки — рядом с настройками
         self.watch_lbl = Label(f_inp, text='', fg='blue', font=("Calibri", 9))
         self.watch_lbl.pack(side=RIGHT, padx=4)
