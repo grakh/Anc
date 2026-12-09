@@ -4345,7 +4345,7 @@ class ErrAnc(Frame):
         except OSError as e:
             note('Нет доступа к папке:\n%s\n%s' % (d, e))
             return
-        plan, n_3d = [], 0
+        plan, n_3d, already = [], 0, []
         for name in names:
             path = os.path.join(d, name)
             try:
@@ -4357,12 +4357,17 @@ class ErrAnc(Frame):
             if not nc_is_3d(txt):
                 continue
             n_3d += 1
+            if ';3Dfix' in txt:
+                already.append(name)          # уже обработан - второй раз не трогаем
+                continue
             nt, log, n = nc_round_corners_3d(txt)
             if n:
                 plan.append((path, name, txt, nt, log, n))
         if not n_3d:
             note('В папке нет 3D-программ (ToolType = 1):\n' + d)
             return
+        if already:
+            self.settext('Уже обработаны (есть ;3Dfix), пропущены: ' + ', '.join(already), 1)
         if not plan:
             note('В 3D-программах нет острых стыков (порог %.0f°).' % TREAT_TURN, False)
             return
@@ -4379,6 +4384,9 @@ class ErrAnc(Frame):
             for path, name, txt, nt, log, n in plan:
                 try:
                     bpath = os.path.join(bdir, name)
+                    if os.path.isfile(bpath) and ';3Dfix' in open(bpath, 'rb').read().decode('latin-1', 'ignore'):
+                        self.settext('%s: ! в %s лежит уже исправленный файл - заменяю оригиналом' % (name, TREAT_DIR), 1)
+                        os.remove(bpath)
                     if not os.path.isfile(bpath):
                         os.makedirs(bdir, exist_ok=True)
                         with open(bpath, 'wb') as f:
