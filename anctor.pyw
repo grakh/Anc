@@ -4397,8 +4397,9 @@ class ErrAnc(Frame):
                     self.settext('%s: ОШИБКА %s' % (name, e), 5)
         finally:
             self._busy = False
-        self.settext('ИТОГО: файлов %d, углов %d, ошибок %d (оригиналы в %s)'
-                     % (ok_files, ok_corners, errs, TREAT_DIR), 4)
+        self.settext('ИТОГО: файлов %d, углов %d, ошибок %d' 
+                     % (ok_files, ok_corners, errs), 4)
+        self.settext('Оригиналы: ' + bdir, 4)
         self.text.see(END)
         if self._poll_job is not None and self.cur_dirs and self.cur_dirs[0] == d:
             self._poll_snap = dir_snapshot(d)
