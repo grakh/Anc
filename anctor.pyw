@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.22'
+ver = 'Anctor V8.23'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -604,7 +604,7 @@ SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'anctor
 DEFAULT_SETTINGS = {'poll_count': 10, 'poll_interval': 5, 'auto_collisions': 0, 'auto_fix': 0,
                     'fix_backup': 1,
                     'warn_pairs': 1,     # предупреждать: контур без парной обточки (второй проход)
-                    'warn_kinks': 0,     # подсветка углов (по умолчанию выкл: петля зависит от станка)
+                    'warn_kinks': 1,     # угол с коротким кадром у вершины (пятка)
                     # Fix G-code: ОДНО значение R_min на всю папку (одинаковая геометрия у всех программ)
                     'fix_dtip': 0.15,    # макс. превышение площадки (Tool-R) над номиналом, мм
                     'fix_ang': 90,       # макс. угол заточки, ° (если в программе меньше - берётся этот)
@@ -1188,8 +1188,11 @@ KINK_TANG_MAX = 10.0 # градусы: больше - уже реальный у
 KINK_DOUBLE = 1.0    # мм: два контура начинаются ближе - в стык заложено два 3D-угла
 KINK_CORNER = 60.0   # градусы: поворот на стыке, который считаем углом детали
 KINK_ARC = 10.0      # градусы: дуга в проходе, после которой угол даёт петлю
-KINK_COR_MIN = 85.0  # градусы: окно углов детали, где появляется петля (замеры технолога)
-KINK_COR_MAX = 100.0 # градусы: у пологих (75°) и крутых (110°) углов петли не было
+KINK_COR_MIN = 85.0  # градусы: окно углов детали (оставлено для истории)
+KINK_COR_MAX = 100.0 # градусы
+KINK_HEEL = 0.20     # мм: пятка инструмента (обычная заточка)
+KINK_HEEL_MAX = 0.26 # мм: максимальная пятка - до неё «зависит от заточки»
+KINK_HEEL_TURN = 45.0 # градусы: что считаем углом в этой проверке
 
 
 def _nc_el_len(e):
@@ -1270,35 +1273,35 @@ def nc_tangent_breaks(conts, lo=KINK_TANG_MIN, hi=KINK_TANG_MAX):
     return out
 
 
-def nc_bad_angles(conts, turn=KINK_TURN):
-    """Что подсвечиваем в 3D: угол детали, в проходе которого есть крутая дуга.
-    Проверено на замерах технолога: у мест с петлёй в проходе дуга поворачивает
-    на 11...31°, у чистых мест - не больше 8°. Смысл: фреза уже идёт по дуге и
-    почти сразу должна развернуться на 90° - сглаживание стойки делает петлю.
-    Ровный угол (дуга 5...8° на большом радиусе) станок проходит без петли."""
+def nc_bad_angles(conts, turn=KINK_TURN, heel=None):
+    """Углы, которые станок не обработает правильно.
+    Правило технолога: от точки «пятка инструмента» до вершины угла должен идти
+    ОДИН элемент. Если кадр, примыкающий к вершине, короче пятки, в зону пятки
+    попадают два элемента - стойка путается и делает петлю или не делает заход.
+    Пятка зависит от заточки (обычно 0.20, бывает до 0.26), поэтому:
+      кадр < heel       - не обработается ни при какой заточке;
+      heel ... heel_max - зависит от заточки."""
     out = []
     for key, c in conts.items():
         if not c['ok'] or len(c['els']) < 2:
             continue
         els = c['els']
-        sw = 0.0
-        for e in els:
-            sw = max(sw, abs(_nc_el_sweep(e)))
-        if sw < KINK_ARC:
-            continue
         best = None
         for k in range(len(els) - 1):
             a, b = els[k], els[k + 1]
             t = math.degrees(_nc_ang(_nf_el_tan(a, True), _nf_el_tan(b, False)))
-            if KINK_COR_MIN <= t <= KINK_COR_MAX and (best is None or t > best[0]):
+            if t > KINK_HEEL_TURN and (best is None or t > best[0]):
                 best = (t, a, b)
         if best is None:
             continue
         t, a, b = best
-        out.append({'key': key, 'x': a['x1'], 'y': a['y1'], 'kind': 'steep',
-                    'turn': t, 'sweep': sw,
-                    'R1': a['R'], 'R2': b['R'],
-                    'L1': _nc_el_len(a), 'L2': _nc_el_len(b)})
+        L1, L2 = _nc_el_len(a), _nc_el_len(b)
+        m = min(L1, L2)
+        if m >= KINK_HEEL_MAX:
+            continue
+        out.append({'key': key, 'x': a['x1'], 'y': a['y1'], 'kind': 'heel',
+                    'turn': t, 'L1': L1, 'L2': L2, 'short': m,
+                    'sure': m < KINK_HEEL})
     return out
 
 
@@ -3614,31 +3617,21 @@ class ErrAnc(Frame):
             self.puts('Микроизломы: не найдено (3D-программ %d, контуров %d)' % (files, len(conts)), 4)
             self._draw_kinks()
             return
+        sure = [h for h in kinks if h.get('sure')]
         byf = {}
         for h in kinks:
             byf.setdefault(h['key'][0], []).append(h)
-        self.puts('Углы с крутой дугой (3D): %d мест в %d файлах - станок сглаживает и делает петлю'
-                  % (len(kinks), len(byf)), 5)
+        self.puts('Углы с коротким кадром у вершины (3D): %d, из них точно не пройдут: %d'
+                  % (len(kinks), len(sure)), 5)
+        self.puts('  кадр короче пятки %.2f мм - угол не обработается; до %.2f - зависит от заточки'
+                  % (KINK_HEEL, KINK_HEEL_MAX), 4)
         for f in sorted(byf):
-            items = sorted(byf[f], key=lambda h: -(h.get('sweep') or h.get('turn') or 0))
+            items = sorted(byf[f], key=lambda h: h.get('short', 0))
             self.puts('  ! %s: %d' % (os.path.basename(f), len(items)), 1)
             for h in items[:12]:
-                if h.get('kind') == 'steep':
-                    r1 = ('R%.2f' % abs(float(h['R1']))) if h.get('R1') else 'лин'
-                    r2 = ('R%.2f' % abs(float(h['R2']))) if h.get('R2') else 'лин'
-                    self.puts('     контур %d: (%.2f, %.2f) угол %.0f°, дуга в проходе %.1f° (%s → %s)'
-                              % (h['key'][1], h['x'], h['y'], h['turn'], h['sweep'], r1, r2), 0)
-                elif 'key2' in h:
-                    self.puts('     контуры %d и %d: (%.2f, %.2f), между входами %.2f мм'
-                              % (h['key'][1], h['key2'][1], h['x'], h['y'], h['d']), 0)
-                elif 'turn' in h:
-                    r1 = ('R%.2f' % abs(float(h['R1']))) if h.get('R1') else 'лин'
-                    r2 = ('R%.2f' % abs(float(h['R2']))) if h.get('R2') else 'лин'
-                    self.puts('     контур %d: (%.2f, %.2f) разрыв касания %.2f° (%s → %s), кадры %.2f/%.2f'
-                              % (h['key'][1], h['x'], h['y'], h['turn'], r1, r2, h['L1'], h['L2']), 0)
-                else:
-                    self.puts('     контур %d: (%.2f, %.2f) микрокадр %.3f мм'
-                              % (h['key'][1], h['x'], h['y'], h['L']), 0)
+                self.puts('     контур %d: (%.2f, %.2f) угол %.0f°, кадры %.3f/%.3f мм - %s'
+                          % (h['key'][1], h['x'], h['y'], h['turn'], h['L1'], h['L2'],
+                             'не пройдёт' if h.get('sure') else 'зависит от заточки'), 0)
             if len(items) > 12:
                 self.puts('     …и ещё %d' % (len(items) - 12), 0)
         self._draw_kinks()
