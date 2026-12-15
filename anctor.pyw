@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.23'
+ver = 'Anctor V8.24'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -93,7 +93,12 @@ def generate_arc_points(x0, y0, x1, y1, cx, cy, is_cw):
         while end_angle <= start_angle:
             end_angle += 2 * math.pi
     sweep = end_angle - start_angle
-    steps = max(4, int(abs(sweep) / (math.pi / 4)))
+    # шаг разбиения дуги: по допуску отклонения хорды (стрелке), а не 45 градусов -
+    # иначе окружность в превью выглядит многоугольником
+    step_ang = math.pi / 4
+    if r > 0.01:
+        step_ang = min(step_ang, 2.0 * math.acos(max(-1.0, min(1.0, 1.0 - 0.01 / r))))
+    steps = max(4, min(720, int(math.ceil(abs(sweep) / max(step_ang, 1e-4)))))
     arc_pts = []
     for k in range(1, steps + 1):
         t = k / steps
