@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.26'
+ver = 'Anctor V8.27'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -230,7 +230,7 @@ def parse_anc_parts(path):
     last_tan = None
     equidistant = None
     with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-        for line in f:
+        for _pn, line in enumerate(f):
             if 'SSDE[SD.USR.ToolData.ProgToolEquidistant' in line:
                 s = line[line.rfind('=') + 1: line.rfind(']')].strip()
                 try:
@@ -288,7 +288,7 @@ def parse_anc_parts(path):
                 kind = 'lead_out'
             else:
                 kind = 'contour'
-            el = {'kind': kind, 'p0': (x, y), 'p1': (nx, ny), 'comp': comp,
+            el = {'i': _pn, 'kind': kind, 'p0': (x, y), 'p1': (nx, ny), 'comp': comp,
                   'comp_on': (41 in gs or 42 in gs), 'comp_off': (40 in gs),
                   'type': 'line'}
             mr = _RE_LR.search(code)
@@ -3230,6 +3230,17 @@ class ErrAnc(Frame):
             current_mode = 0
             cutting_started = False
             text_all = ''
+            lead_parts, lead_eq = [], None
+            try:
+                lead_parts, lead_eq = parse_anc_parts(files)
+            except Exception as e:
+                self.puts(f"Ошибка разбора лидов: {e}", 1)
+            lead_arcs = {}
+            for _p in lead_parts:
+                for _el in _p.get('els', []):
+                    if _el.get('kind') in ('lead_in', 'lead_out') and _el.get('type') == 'arc' \
+                            and _el.get('c') is not None and 'i' in _el:
+                        lead_arcs[_el['i']] = (_el['c'][0], _el['c'][1], bool(_el.get('cw', False)))
             try:
                 with open(files, 'r', encoding='utf-8', errors='ignore') as f:
                     text_all = f.read()          # нужен и для проверки парной обточки
@@ -3246,7 +3257,34 @@ class ErrAnc(Frame):
                         new_x = float(match_x.group(1)) if match_x else current_x
                         new_y = float(match_y.group(1)) if match_y else current_y
                         has_pos_change = (match_x is not None or match_y is not None)
-                        if current_mode == 0:
+                        _code0 = line.split(';')[0]
+                        _old_lead = None
+                        if re.search(r'\bG12\b', _code0):
+                            _old_lead = 'in'
+                        elif re.search(r'\bG13\b', _code0):
+                            _old_lead = 'out'
+                        if _old_lead and has_pos_change and _ln in lead_arcs:
+                            if pending_g0:
+                                for gx1, gy1, gx2, gy2 in pending_g0:
+                                    g0_moves.append((gx1, gy1, gx2, gy2))
+                                    self.g_min_x = min(self.g_min_x, gx1, gx2)
+                                    self.g_max_x = max(self.g_max_x, gx1, gx2)
+                                    self.g_min_y = min(self.g_min_y, gy1, gy2)
+                                    self.g_max_y = max(self.g_max_y, gy1, gy2)
+                                pending_g0 = []
+                            cutting_started = True
+                            _cx, _cy, _cw = lead_arcs[_ln]
+                            arc_pts = generate_arc_points(current_x, current_y, new_x, new_y, _cx, _cy, _cw)
+                            if not current_cut:
+                                current_cut.append((current_x, current_y))
+                            for px, py in arc_pts:
+                                current_cut.append((px, py))
+                                self.g_min_x = min(self.g_min_x, px)
+                                self.g_max_x = max(self.g_max_x, px)
+                                self.g_min_y = min(self.g_min_y, py)
+                                self.g_max_y = max(self.g_max_y, py)
+                            current_x, current_y = new_x, new_y
+                        elif current_mode == 0:
                             if has_pos_change and (current_x != new_x or current_y != new_y):
                                 if cutting_started:
                                     pending_g0.append((current_x, current_y, new_x, new_y))
@@ -3383,12 +3421,6 @@ class ErrAnc(Frame):
             self.cached_paths[files]['pair_skip'] = (
                 not text_all or nc_is_3d(text_all) or nc_is_corner(fl, self.settings.get('fix_corner_mask', 'corner')))
             self.cached_paths[files]['is3d'] = bool(text_all) and nc_is_3d(text_all)
-            # --- разбор PART'ов для проверки лидов ---
-            try:
-                lead_parts, lead_eq = parse_anc_parts(files)
-            except Exception as e:
-                lead_parts, lead_eq = [], None
-                self.puts(f"Ошибка разбора лидов: {e}", 1)
             self.cached_paths[files]['parts'] = lead_parts
             self.cached_paths[files]['eq'] = lead_eq
             is_default_active = fl.lower().endswith('_all_r.anc')
