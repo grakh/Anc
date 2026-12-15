@@ -50,11 +50,27 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.25'
+ver = 'Anctor V8.26'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
 # ============================================================
+
+
+
+def _edit_param_line(line, btn, val):
+    """Правка одного кадра кнопками Angle(1)/Height(2)/ABS(3)/add Comp(4)."""
+    if btn == 1 and 'SSDE[SD.WZRec.UD.Ed[1].Geo.Ang' in line:
+        return re.sub(r'(Geo\.Ang\s*=\s*)[\d.]+', lambda m: m.group(1) + val, line, count=1)
+    if btn == 2 and 'ProgDieHeight' in line:
+        return re.sub(r'(ProgDieHeight\s*=\s*)(?:ABS\(\s*)?[\d.]+(?:\s*\))?',
+                      lambda m: m.group(1) + val, line, count=1)
+    if btn == 3 and 'ABS(' in line and ('ProgZDepth' in line or 'ZPosDiaMeas' in line):
+        return re.sub(r'(ZPosDiaMeas|ProgZDepth)(\s*=\s*ABS\()\s*[\d.]+\s*\)',
+                      lambda m: m.group(1) + m.group(2) + val + ')', line)
+    if btn == 4 and 'ToolCompMode' in line:
+        return re.sub(r'(ToolCompMode\s*=\s*)[^\]\r\n]*', lambda m: m.group(1) + '0', line, count=1)
+    return line
 
 
 def _ssde_val(line, name):
@@ -4510,47 +4526,50 @@ class ErrAnc(Frame):
         self.entr.focus()
 
     def repls(self, wDir, btn):
-        allanc = []
-        if wDir == '': return 0
-        wDir = "\\\\storage\\Zakaz\\" + wDir[0:-3]+"000-"+ wDir[0:-3]+"999\\"+wDir+"\\"+wDir+"-NC"
-        if os.path.exists(wDir):
-            for fileHere in os.listdir(wDir):
-                if fileHere == [] or not fileHere.endswith('.anc'): continue
-                allanc.append(os.path.join(wDir, fileHere))
-        for files in allanc:
-            seeks = 0
+        """Правка параметров инструмента кнопками Angle(1)/Height(2)/ABS(3)/add Comp(4).
+        Файл читается целиком, каждая строка правится по своему полю и пишется заново
+        (атомарно). Раньше писали через seek со смещениями - и строки склеивались."""
+        if wDir == '':
+            return 0
+        val = self.repl.get().strip()
+        if not os.path.isdir(wDir):
+            wDir = "\\\\storage\\Zakaz\\" + wDir[0:-3] + "000-" + wDir[0:-3] + "999\\" + wDir + "\\" + wDir + "-NC"
+        if not (wDir and os.path.exists(wDir)):
+            return 0
+        files = [os.path.join(wDir, n) for n in os.listdir(wDir) if n.endswith('.anc')]
+        for files_ in files:
             try:
-                with open(files, "r+") as f:
-                    my_lines = f.readlines()
-                    for line in my_lines:
-                        seeks += len(line)+1
-                        if btn == 1 and 'SSDE[SD.WZRec.UD.Ed[1].Geo.Ang' in line:
-                            temp = '        '; f.seek(seeks-10); f.write(temp)
-                            f.seek(seeks-len(line)-1)
-                            temp = line[:line.rfind("=")+2] + self.repl.get() + "]"
-                            f.write(temp)
-                        elif btn == 2 and 'ProgDieHeight' in line:
-                            temp = '        '; f.seek(seeks-10); f.write(temp)
-                            f.seek(seeks-len(line)-1)
-                            temp = line[:line.rfind("=")+2] + self.repl.get() + "]"
-                            f.write(temp)
-                        elif btn == 3 and 'ABS(' in line:
-                            temp = '        '; f.seek(seeks-10); f.write(temp)
-                            f.seek(seeks-len(line)-1)
-                            temp = line[:line.rfind("(")+1] + self.repl.get() + ")]"
-                            f.write(temp)
-                        elif btn == 4 and 'ToolCompMode' in line:
-                            temp = '        '; f.seek(seeks-10); f.write(temp)
-                            f.seek(seeks-len(line)-1)
-                            temp = line[:line.rfind("=")] + "= 0]"
-                            f.write(temp)
-            except Exception as e: print(f"Ошибка модификации: {e}")
-            if btn == 1:
-                nfile = files[:files.find("_")+1]
-                new_files = nfile + self.repl.get() + files[files.find("_", len(nfile), len(files)):]
-                try: os.rename(files, new_files)
-                except Exception as e: print(f"Ошибка переименования: {e}")
+                with open(files_, 'rb') as f:
+                    raw = f.read()
+                text = raw.decode('latin-1')
+                lines = text.splitlines(keepends=True)
+                out = []
+                changed = False
+                for line in lines:
+                    new = _edit_param_line(line, btn, val)
+                    if new != line:
+                        changed = True
+                    out.append(new)
+                if changed:
+                    tmp = files_ + '.edtmp'
+                    with open(tmp, 'wb') as f:
+                        f.write(''.join(out).encode('latin-1'))
+                    os.replace(tmp, files_)
+            except Exception as e:
+                print('Ошибка модификации: %s' % e)
+            if btn == 1 and val:
+                base = os.path.basename(files_)
+                parts = base.split('_')
+                if len(parts) > 2:
+                    new_base = parts[0] + '_' + val + '_' + '_'.join(parts[2:])
+                    new_files = os.path.join(wDir, new_base)
+                    try:
+                        if os.path.normcase(new_files) != os.path.normcase(files_):
+                            os.replace(files_, new_files)
+                    except Exception as e:
+                        print('Ошибка переименования: %s' % e)
         self.entr.focus()
+        return 0
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
