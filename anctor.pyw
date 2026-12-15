@@ -50,11 +50,20 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.24'
+ver = 'Anctor V8.25'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
 # ============================================================
+
+
+def _ssde_val(line, name):
+    """Значение SSDE[<name> = ...] из строки: число, ABS(...) или дробь a/b.
+    В старых файлах несколько директив склеены в одну строку, поэтому ищем
+    по имени поля, а не по последнему '='."""
+    m = re.search(re.escape(name) + r'\s*=\s*(?:ABS\(\s*)?([+-]?\d*\.?\d+(?:/\d*\.?\d+)?)', line)
+    return m.group(1) if m else None
+
 
 def get_arc_center_from_r(x0, y0, x1, y1, r_val, is_cw):
     dx = x1 - x0
@@ -3288,30 +3297,35 @@ class ErrAnc(Frame):
                                     self.g_max_y = max(self.g_max_y, current_y, new_y)
                                 current_x, current_y = new_x, new_y
                         if 'SSDE[SD.WZRec.UD.Ed[1].Geo.Ang' in line:
-                            angl = line[line.rfind('=')+2: line.rfind(']')]
-                            k = 0
-                            if len(angle) > 1 and angle[1] != angl: k = 1
-                            if angl != angleXML: k += 2
-                            self.puts('Angle = %s' % angl, k)
+                            angl = _ssde_val(line, 'Geo.Ang')
+                            if angl is not None:
+                                k = 0
+                                if len(angle) > 1 and angle[1] != angl: k = 1
+                                if angl != angleXML: k += 2
+                                self.puts('Angle = %s' % angl, k)
                         if 'ProgDieHeight' in line:
-                            hi = line[line.rfind('=')+2: line.rfind(']')]
-                            if hi != heightXML: self.puts('Height = %s' % hi, 2)
-                            else: self.puts('Height = %s' % hi, 0)
+                            hi = _ssde_val(line, 'ProgDieHeight')
+                            if hi is not None:
+                                if hi != heightXML: self.puts('Height = %s' % hi, 2)
+                                else: self.puts('Height = %s' % hi, 0)
                         if 'SSDE[SD.USR.ToolData.ProgToolEquidistant' in line:
-                            eq_str = line[line.rfind('=')+2: line.rfind(']')].strip()
-                            if '/' in eq_str:
-                                parts_eq = eq_str.split('/')
-                                try:
-                                    self.equidistant = float(parts_eq[0]) / float(parts_eq[1])
-                                except:
-                                    pass
-                            else:
-                                try:
-                                    self.equidistant = float(eq_str)
-                                except:
-                                    pass
+                            eq_str = _ssde_val(line, 'ProgToolEquidistant')
+                            if eq_str:
+                                if '/' in eq_str:
+                                    parts_eq = eq_str.split('/')
+                                    try:
+                                        self.equidistant = float(parts_eq[0]) / float(parts_eq[1])
+                                    except:
+                                        pass
+                                else:
+                                    try:
+                                        self.equidistant = float(eq_str)
+                                    except:
+                                        pass
                         if 'ZPosDiaMeas' in line:
-                            dp = line[line.rfind('(')+1: line.rfind(']')-1]
+                            dp = _ssde_val(line, 'ZPosDiaMeas')
+                            if dp is None:
+                                continue
                             if dp == '0.25' : nx = 6
                             else : nx = 7
                             if getattr(self, 'cutXML', 'false') == 'true':
