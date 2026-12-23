@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.27'
+ver = 'Anctor V8.28'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -346,12 +346,74 @@ def lead_tool_center(part, r):
                 out.append((p[0] + side * r * n[0], p[1] + side * r * n[1], el['kind']))
     return out
 
+def _part_geom_key(p):
+    """Ключ геометрии контура PART (без лидов): bbox + площадь + периметр.
+    Не зависит от направления обхода и от того, где стоит точка старта/стык кадров."""
+    pts = []
+    for el in p.get('els', ()):
+        if el.get('kind') != 'contour':
+            continue
+        for q, _ in sample_element(el, 0.05):
+            pts.append(q)
+    if len(pts) < 3:
+        return ()
+    xs = [q[0] for q in pts]
+    ys = [q[1] for q in pts]
+    area = 0.0
+    per = 0.0
+    for i in range(len(pts)):
+        a = pts[i]
+        b = pts[(i + 1) % len(pts)]
+        area += a[0] * b[1] - b[0] * a[1]
+        per += math.hypot(b[0] - a[0], b[1] - a[1])
+    return (round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2),
+            round(abs(area) / 2.0, 1), round(per, 1))
+
+
+def _contours_share_boundary(pa, pb, eps=0.02, min_frac=0.5):
+    """pb-контур в основном лежит на pa-контуре (парная обточка/общая кромка)."""
+    segs = []
+    for el in pa.get('els', ()):
+        if el.get('kind') != 'contour':
+            continue
+        pts = [q for q, _ in sample_element(el, 0.1)]
+        for a, b in zip(pts, pts[1:]):
+            segs.append((a, b))
+    if not segs:
+        return False
+    cell = 1.0
+    grid = {}
+    for a, b in segs:
+        for gx in range(int(min(a[0], b[0]) // cell), int(max(a[0], b[0]) // cell) + 1):
+            for gy in range(int(min(a[1], b[1]) // cell), int(max(a[1], b[1]) // cell) + 1):
+                grid.setdefault((gx, gy), []).append((a, b))
+    total = hit = 0
+    for el in pb.get('els', ()):
+        if el.get('kind') != 'contour':
+            continue
+        for q, _ in sample_element(el, 0.2):
+            total += 1
+            gx, gy = int(q[0] // cell), int(q[1] // cell)
+            best = 1e9
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for a, b in grid.get((gx + dx, gy + dy), ()):
+                        d, _ = _point_seg_dist(q[0], q[1], a[0], a[1], b[0], b[1])
+                        if d < best:
+                            best = d
+            if best <= eps:
+                hit += 1
+    return total > 0 and hit >= total * min_frac
+
+
 def _part_r(p, r):
     return p.get('eq') or r
 
-def find_lead_gouges(parts, r, tol=0.01, progress=None):
+def find_lead_gouges(parts, r, tol=0.01, progress=None, margin=0.0):
     """Список врезаний: (part_idx, target_part_idx, kind, depth, (x, y)).
-    depth — на сколько мм инструмент заходит за кромку."""
+    depth — на сколько мм инструмент заходит за кромку (отрицательное = запас).
+    margin — запас до чужой кромки, при котором писать предупреждение; парная
+    обточка того же контура не считается."""
     cell = max([r] + [_part_r(p, r) for p in parts] + [0.1])
     grid = defaultdict(list)
     segs = []
@@ -366,11 +428,14 @@ def find_lead_gouges(parts, r, tol=0.01, progress=None):
                 for gx in range(int(min(a[0], b[0]) // cell), int(max(a[0], b[0]) // cell) + 1):
                     for gy in range(int(min(a[1], b[1]) // cell), int(max(a[1], b[1]) // cell) + 1):
                         grid[(gx, gy)].append(si)
+    keys = [_part_geom_key(p) for p in parts]
+    share_cache = {}
     worst = {}
     for pi, p in enumerate(parts):
         if progress:
             progress(pi, len(parts))
         rp = _part_r(p, r)
+        limit_other = rp + margin if margin > 0 else rp - tol
         for x, y, kind in lead_tool_center(p, rp):
             gx, gy = int(x // cell), int(y // cell)
             seen = set()
@@ -381,8 +446,17 @@ def find_lead_gouges(parts, r, tol=0.01, progress=None):
                             continue
                         seen.add(si)
                         pj, a, b = segs[si]
+                        if pj != pi and keys[pj] == keys[pi]:
+                            continue        # парная обточка того же контура
                         d, _ = _point_seg_dist(x, y, a[0], a[1], b[0], b[1])
-                        if d < rp - tol:
+                        lim = (rp - tol) if pj == pi else limit_other
+                        if d < lim:
+                            if pj != pi and d >= rp - tol:
+                                ck = (pi, pj)
+                                if ck not in share_cache:
+                                    share_cache[ck] = _contours_share_boundary(p, parts[pj])
+                                if share_cache[ck]:
+                                    continue    # та же кромка, не чужая
                             key = (pi, pj, kind)
                             depth = rp - d
                             if key not in worst or depth > worst[key][0]:
@@ -410,9 +484,11 @@ def find_lead_gouges(parts, r, tol=0.01, progress=None):
             merged.append(row)
     return merged
 
-def find_contour_collisions(parts, r, tol=0.01, progress=None):
+def find_contour_collisions(parts, r, tol=0.01, progress=None, margin=0.0):
     """Контур одного PART срезает кромку ДРУГОГО PART.
     Центр инструмента на контуре (со смещением G41/G42) ближе r к чужому контуру.
+    depth — заход (отрицательное = запас до кромки). margin — запас для
+    предупреждения; парная обточка того же контура не считается.
     Возвращает (part_idx, target_part_idx, depth, (x, y)) — худшая точка на пару."""
     cell = max([r] + [_part_r(p, r) for p in parts] + [0.1])
     grid = defaultdict(list)
@@ -428,11 +504,14 @@ def find_contour_collisions(parts, r, tol=0.01, progress=None):
                 for gx in range(int(min(a[0], b[0]) // cell), int(max(a[0], b[0]) // cell) + 1):
                     for gy in range(int(min(a[1], b[1]) // cell), int(max(a[1], b[1]) // cell) + 1):
                         grid[(gx, gy)].append(si)
+    keys = [_part_geom_key(p) for p in parts]
+    share_cache = {}
     worst = {}
     for pi, p in enumerate(parts):
         if progress:
             progress(pi, len(parts))
         rp = _part_r(p, r)
+        limit_other = rp + margin if margin > 0 else rp - tol
         for el in p['els']:
             if el['kind'] != 'contour':
                 continue
@@ -452,10 +531,18 @@ def find_contour_collisions(parts, r, tol=0.01, progress=None):
                                 continue
                             seen.add(si)
                             pj, a, b = segs[si]
+                            if pj != pi and keys[pj] == keys[pi]:
+                                continue
                             d, _ = _point_seg_dist(x, y, a[0], a[1], b[0], b[1])
                             if pj == pi:
                                 own_min = min(own_min, d)
-                            elif d < rp - tol and d < hits.get(pj, float('inf')):
+                            elif d < limit_other and d < hits.get(pj, float('inf')):
+                                if d >= rp - tol:
+                                    ck = (pi, pj)
+                                    if ck not in share_cache:
+                                        share_cache[ck] = _contours_share_boundary(p, parts[pj])
+                                    if share_cache[ck]:
+                                        continue        # та же кромка, не чужая
                                 hits[pj] = d
                 # точка, которая режет свой же контур, — перехлёст эквидистанты
                 # на внутреннем углу; станок её срезает, не учитываем
@@ -643,8 +730,9 @@ DEFAULT_SETTINGS = {'poll_count': 10, 'poll_interval': 5, 'auto_collisions': 0, 
                     'fix_move_entry': 0, # переносить вход/выход контура из дуги на середину длинной прямой
                     'fix_rmin_all': 0.5, # мин. радиус углов макета для всех программ (кроме 3D), мм; 0 = по допускам
                     'fix_corner_mask': 'corner',   # программы доработки мелких углов (подстроки через запятую)
+                    'near_margin': 0.05,  # мм: запас до чужой кромки (заточка/погрешность), ниже - предупреждение
                     }
-FLOAT_SETTINGS = ('fix_dtip', 'fix_ang', 'fix_safety', 'fix_rmin_all')
+FLOAT_SETTINGS = ('fix_dtip', 'fix_ang', 'fix_safety', 'fix_rmin_all', 'near_margin')
 STR_SETTINGS = ('fix_corner_mask',)
 
 def load_settings():
@@ -3758,6 +3846,11 @@ class ErrAnc(Frame):
 
         green = []   # (x, y, file, part, target_part, depth, r)
         red = []     # (x, y, file, part, target_part, kind, depth, r)
+        near = []    # (x, y, file, part, target_part, kind, clearance)
+        try:
+            margin = max(0.0, float(self.settings.get('near_margin', 0.05)))
+        except (TypeError, ValueError):
+            margin = 0.05
 
         for file_path, data in self.cached_paths.items():
             if only is not None:                  # автопроверка: свой список файлов
@@ -3771,17 +3864,25 @@ class ErrAnc(Frame):
             r = data.get('eq') or self.equidistant
             radii = sorted({round(p.get('eq') or r, 4) for p in parts})
             n_green = n_red = 0
+            near_before = len(near)
             # 1. контур срезает кромку другого PART (светло-зелёный)
-            for pi, pj, depth, (x, y) in find_contour_collisions(parts, r, progress=prog):
-                green.append((x, y, file_path, pi, pj, depth, _part_r(parts[pi], r)))
-                n_green += 1
+            for pi, pj, depth, (x, y) in find_contour_collisions(parts, r, progress=prog, margin=margin):
+                if depth > 0.01:
+                    green.append((x, y, file_path, pi, pj, depth, _part_r(parts[pi], r)))
+                    n_green += 1
+                else:
+                    near.append((x, y, file_path, pi, pj, 'contour', -depth))
             # 2. врезание лидов (тёмно-зелёный)
-            for pi, pj, kind, depth, (x, y) in find_lead_gouges(parts, r, progress=prog):
-                red.append((x, y, file_path, pi, pj, kind, depth, _part_r(parts[pi], r)))
-                n_red += 1
+            for pi, pj, kind, depth, (x, y) in find_lead_gouges(parts, r, progress=prog, margin=margin):
+                if depth > 0.01:
+                    red.append((x, y, file_path, pi, pj, kind, depth, _part_r(parts[pi], r)))
+                    n_red += 1
+                else:
+                    near.append((x, y, file_path, pi, pj, kind, -depth))
+            n_near = len(near) - near_before
             self.puts(f"{os.path.basename(file_path)}: PART={len(parts)}, "
                       f"радиус={', '.join(str(v) for v in radii) or '?'}, "
-                      f"пути={n_green}, лиды={n_red}", 4)
+                      f"пути={n_green}, лиды={n_red}, близко={n_near}", 4)
             if parts and n_green > len(parts) * 0.3:
                 self.puts("  Подозрительно много пересечений — проверьте радиус "
                           "(ProgToolEquidistant) в этом файле", 3)
@@ -3803,6 +3904,12 @@ class ErrAnc(Frame):
                                          outline='#006400', width=2, tags="intersection")
             self.plot_canvas.create_text(sx, sy - rr - 6, text=f"PART{pi + 1} {depth:.2f}",
                                          fill='#006400', font=("Calibri", 8, "bold"), tags="intersection")
+        for x, y, f, pi, pj, kind, clearance in near:
+            sx, sy = to_screen(x, y)
+            self.plot_canvas.create_rectangle(sx - 7, sy - 7, sx + 7, sy + 7,
+                                              outline='#FF8C00', width=2, tags="intersection")
+            self.plot_canvas.create_text(sx, sy - 14, text=f"запас {clearance:.3f}",
+                                         fill='#FF8C00', font=("Calibri", 8, "bold"), tags="intersection")
 
         # ---------- Лог ----------
         MAX_LOG = 40
@@ -3815,6 +3922,18 @@ class ErrAnc(Frame):
                 self.puts(f"  ... и ещё {len(green) - MAX_LOG}", 5)
         else:
             self.puts("Пересечений путей не найдено", 4)
+        if near:
+            self.puts(f"Близко к чужой кромке (запас < {margin:g} мм): {len(near)}", 3)
+            for k, (x, y, f, pi, pj, kind, clearance) in enumerate(sorted(near, key=lambda t: t[6])[:MAX_LOG], 1):
+                if kind == 'contour':
+                    who = f'PART{pi + 1} -> PART{pj + 1}'
+                else:
+                    lead = 'лид-вход' if kind == 'lead_in' else 'лид-выход'
+                    who = f'PART{pi + 1} {lead} -> PART{pj + 1}'
+                self.puts(f"  #{k}: {os.path.basename(f)} {who}: запас {clearance:.3f} мм, "
+                          f"точка=({x:.2f}, {y:.2f})", 3)
+            if len(near) > MAX_LOG:
+                self.puts(f"  ... и ещё {len(near) - MAX_LOG}", 3)
         if red:
             self.puts(f"Врезания лидов: {len(red)}", 5)
             for k, (x, y, f, pi, pj, kind, depth, r) in enumerate(sorted(red, key=lambda t: -t[6])[:MAX_LOG], 1):
@@ -3974,6 +4093,11 @@ class ErrAnc(Frame):
         wkin_var = IntVar(value=1 if self.settings.get('warn_kinks', 1) else 0)
         Checkbutton(fa, text='Подсвечивать микроизломы (короткий кадр с переломом)',
                     variable=wkin_var).pack(anchor=W)
+        nmf = Frame(fa); nmf.pack(anchor=W, pady=(3, 0))
+        Label(nmf, text='Запас до чужой кромки (заточка), мм:').pack(side=LEFT)
+        near_e = Entry(nmf, width=7)
+        near_e.insert(0, '%g' % self.settings.get('near_margin', 0.05))
+        near_e.pack(side=LEFT, padx=4)
         fxh = Frame(win); fxh.grid(row=5, column=0, columnspan=2, sticky=W, padx=10, pady=(8, 0))
         Label(fxh, text='Fix G-code', font=("Calibri", 10, "bold")).pack(side=LEFT)
         frad_var = IntVar(value=1 if self.settings.get('fix_radius', 1) else 0)
@@ -4024,6 +4148,13 @@ class ErrAnc(Frame):
             self.settings['auto_fix'] = afix_var.get()
             self.settings['warn_pairs'] = wpar_var.get()
             self.settings['warn_kinks'] = wkin_var.get()
+            try:
+                nm = float(near_e.get().replace(',', '.'))
+                if not 0 <= nm < 5: raise ValueError
+            except ValueError:
+                showerror('Настройки', 'Запас: число в мм (0..5)', parent=win)
+                return
+            self.settings['near_margin'] = nm
             self.settings.update(fixv)
             self.settings['fix_corner_mask'] = corner_e.get().strip()
             self.settings['fix_backup'] = bak_var.get()
