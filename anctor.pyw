@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.28'
+ver = 'Anctor V8.29'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -3924,16 +3924,6 @@ class ErrAnc(Frame):
             self.puts("Пересечений путей не найдено", 4)
         if near:
             self.puts(f"Близко к чужой кромке (запас < {margin:g} мм): {len(near)}", 3)
-            for k, (x, y, f, pi, pj, kind, clearance) in enumerate(sorted(near, key=lambda t: t[6])[:MAX_LOG], 1):
-                if kind == 'contour':
-                    who = f'PART{pi + 1} -> PART{pj + 1}'
-                else:
-                    lead = 'лид-вход' if kind == 'lead_in' else 'лид-выход'
-                    who = f'PART{pi + 1} {lead} -> PART{pj + 1}'
-                self.puts(f"  #{k}: {os.path.basename(f)} {who}: запас {clearance:.3f} мм, "
-                          f"точка=({x:.2f}, {y:.2f})", 3)
-            if len(near) > MAX_LOG:
-                self.puts(f"  ... и ещё {len(near) - MAX_LOG}", 3)
         if red:
             self.puts(f"Врезания лидов: {len(red)}", 5)
             for k, (x, y, f, pi, pj, kind, depth, r) in enumerate(sorted(red, key=lambda t: -t[6])[:MAX_LOG], 1):
