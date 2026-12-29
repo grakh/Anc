@@ -50,7 +50,7 @@ import hashlib
 
 allanc = []
 mark = False
-ver = 'Anctor V8.29'
+ver = 'Anctor V8.30'
 
 # ============================================================
 # === ГЕОМЕТРИЧЕСКИЕ ФУНКЦИИ ===
@@ -727,7 +727,6 @@ DEFAULT_SETTINGS = {'poll_count': 10, 'poll_interval': 5, 'auto_collisions': 0, 
                     'fix_ang': 90,       # макс. угол заточки, ° (если в программе меньше - берётся этот)
                     'fix_safety': 0.03,  # страховка, мм
                     'fix_radius': 1,     # коррекция малых внутренних радиусов (R_min): 1 вкл, 0 выкл
-                    'fix_move_entry': 0, # переносить вход/выход контура из дуги на середину длинной прямой
                     'fix_rmin_all': 0.5, # мин. радиус углов макета для всех программ (кроме 3D), мм; 0 = по допускам
                     'fix_corner_mask': 'corner',   # программы доработки мелких углов (подстроки через запятую)
                     'near_margin': 0.05,  # мм: запас до чужой кромки (заточка/погрешность), ниже - предупреждение
@@ -801,6 +800,7 @@ def is_auto_collision_file(path):
 
 NF_MIN_LEN = 0.010          # мм, кадры короче считаются микро-кадрами (стойка: Cornering error 10219 'Split' на 7 мкм)
 NF_BACKUP_DIR = '_orig_fix' # подпапка для оригиналов
+MOVE_BACKUP_DIR = '_orig_entry'  # оригиналы для кнопки «Вход/выход»
 _NF_MOTION_G = {0, 1, 2, 3, 12, 13}
 _NF_TOKEN_OK = re.compile(r'^(G\d+(\.\d+)?|[XYZRIJKFSMHDT]-?\d*\.?\d+|[A-Z][A-Z0-9]*\([^)]*\))$')
 _NF_WORD = re.compile(r'([XYZRIJKF])(-?\d*\.?\d+)')
@@ -1911,6 +1911,56 @@ def nc_move_entries(text, min_line=2.0, targets=None):
     return ('\r\n' if crlf else '\n').join(out), log, moved
 
 
+
+def nc_move_entries_batch(texts, groups):
+    """Перенести вход/выход контура из дуги на середину прямой во всех 2D-файлах папки.
+    texts: {имя: текст}, groups: {имя: группа} (2 = 3D, не трогаем).
+    Меняет texts на месте; возвращает (moved_files, move_logs)."""
+    moved_files = set()
+    move_logs = {}
+    orig_start = {}
+    for nm in texts:
+        if groups.get(nm) == 2:
+            continue
+        for ct, c in nc_contours(texts[nm]).items():
+            orig_start[(nm, ct)] = c['start']
+    for nm in texts:
+        if groups.get(nm) == 2:
+            continue
+        mt, mlog, mn = nc_move_entries(texts[nm])
+        if mt is not None:
+            texts[nm] = mt
+            moved_files.add(nm)
+        if mlog:
+            move_logs[nm] = mlog
+    if moved_files:
+        cts_all = {}
+        for nm in texts:
+            if groups.get(nm) == 2:
+                continue
+            for ct, c in nc_contours(texts[nm]).items():
+                cts_all[(nm, ct)] = c
+        tg = {}
+        for (fa, ca), (fb, cb) in nc_find_pairs(cts_all):
+            if fa not in moved_files and fb not in moved_files:
+                continue
+            oa, ob = orig_start.get((fa, ca)), orig_start.get((fb, cb))
+            if oa is None or ob is None or math.hypot(oa[0] - ob[0], oa[1] - ob[1]) > 0.01:
+                continue
+            sa, sb = cts_all[(fa, ca)]['start'], cts_all[(fb, cb)]['start']
+            if math.hypot(sa[0] - sb[0], sa[1] - sb[1]) > 1e-3:
+                tg.setdefault(fb, {})[cb] = sa
+        for fb, tgt in tg.items():
+            mt, mlog, mn = nc_move_entries(texts[fb], targets=tgt)
+            if mt is not None:
+                texts[fb] = mt
+                moved_files.add(fb)
+            if mn < len(tgt):
+                move_logs.setdefault(fb, []).append(
+                    '  ! обратных проходов не удалось перенести в точку входа прямого: %d' % (len(tgt) - mn))
+    return moved_files, move_logs
+
+
 def nc_update_dla(text):
     """Пересчитать CLN(DLAn) у каждого контура после правок.
     CAM ставит для контура DLA = (кадров между G12 и G13) - 2, но не больше общего CLN(DLA..) в шапке.
@@ -2965,6 +3015,8 @@ class ErrAnc(Frame):
         # коррекция G-кода (Cornering / Corner peaks) для всей папки NC
         self.fix_btn = Button(f_inp, text='⚒ Fix G-code', fg='darkgreen', command=self.fix_gcode)
         self.fix_btn.pack(side=RIGHT, padx=2)
+        self.entry_btn = Button(f_inp, text='Вход/выход', fg='darkblue', command=self.move_entry_gcode)
+        self.entry_btn.pack(side=RIGHT, padx=2)
         # Кнопка «3D углы» отключена: скругление убирает заход в угол.
         # Включить, когда будет согласовано, что именно менять при остром угле.
         self.treat_btn = Button(f_inp, text='3D углы', fg='darkblue', command=self.treat_3d)
@@ -4093,9 +4145,6 @@ class ErrAnc(Frame):
         frad_var = IntVar(value=1 if self.settings.get('fix_radius', 1) else 0)
         Checkbutton(fxh, text='коррекция малых радиусов (R_min, один на основные программы)',
                     variable=frad_var).pack(side=LEFT, padx=6)
-        fmove_var = IntVar(value=1 if self.settings.get('fix_move_entry', 0) else 0)
-        Checkbutton(win, text='Fix: переносить вход/выход контура из дуги на середину длинной прямой',
-                    variable=fmove_var).grid(row=8, column=0, columnspan=2, sticky=W, padx=10)
         fx = Frame(win); fx.grid(row=6, column=0, columnspan=2, sticky=W, padx=10)
         fix_e = {}
         for r, (title, k) in enumerate((('Площадка: макс. + к номиналу, мм', 'fix_dtip'),
@@ -4149,7 +4198,6 @@ class ErrAnc(Frame):
             self.settings['fix_corner_mask'] = corner_e.get().strip()
             self.settings['fix_backup'] = bak_var.get()
             self.settings['fix_radius'] = frad_var.get()
-            self.settings['fix_move_entry'] = fmove_var.get()
             if not save_settings(self.settings):
                 showerror('Настройки', 'Не удалось сохранить:\n' + SETTINGS_FILE, parent=win)
             win.destroy()
@@ -4174,6 +4222,121 @@ class ErrAnc(Frame):
                 return d
         d = askdirectory(mustexist=True, title='Папка с NC-программами для коррекции')
         return os.path.normpath(d) if d else None
+
+    # ---------- перенос входа/выхода контура (отдельная кнопка) ----------
+    def move_entry_gcode(self, d=None):
+        """Перенести вход/выход контура из дуги на середину длинной прямой.
+        Только 2D-программы, 3D (ToolType = 1) не трогаются; оригиналы - в MOVE_BACKUP_DIR."""
+        def note(text, err=True):
+            if err:
+                showerror('Вход/выход', text)
+            else:
+                showinfo('Вход/выход', text)
+        if self._busy:
+            note('Дождитесь окончания текущей проверки.', False)
+            return
+        if d is None:
+            d = self._fix_target_dir()
+        if not d:
+            return
+        try:
+            files = sorted(os.path.join(d, n) for n in os.listdir(d)
+                           if n.lower().endswith('.anc') and os.path.isfile(os.path.join(d, n)))
+        except OSError as e:
+            note('Нет доступа к папке:\n%s\n%s' % (d, e))
+            return
+        if not files:
+            note('В папке нет файлов .anc:\n' + d, False)
+            return
+        cmask = self.settings.get('fix_corner_mask', 'corner')
+        orig, texts, groups = {}, {}, {}
+        for path in files:
+            name = os.path.basename(path)
+            try:
+                with open(path, 'rb') as f:
+                    raw = f.read()
+            except OSError as e:
+                note('Не прочитать файл:\n%s\n%s' % (path, e))
+                return
+            txt = raw.decode('latin-1')
+            grp = 2 if nc_is_3d(txt) else (1 if nc_is_corner(name, cmask) else 0)
+            if grp == 2:
+                continue
+            orig[name], texts[name], groups[name] = raw, txt, grp
+        if not texts:
+            note('В папке только 3D-программы (или нет 2D):\n' + d, False)
+            return
+        msg = ('Папка:\n%s\n\n2D-программ: %d\n'
+               'Перенести вход/выход контура из дуги на середину длинной прямой?\n'
+               'Оригиналы: %s' % (d, len(texts), MOVE_BACKUP_DIR))
+        if not self.question('Вход/выход', msg):
+            return
+        bdir = os.path.join(d, MOVE_BACKUP_DIR)
+        fix_lines = []
+        _settext = self.settext
+        def rec(text='', colo=0):
+            fix_lines.append((text, colo))
+            _settext(text, colo)
+        self.settext = rec
+        self._busy = True
+        self.entry_btn.config(state=DISABLED)
+        n_files = n_err = 0
+        try:
+            self.settext('=== Вход/выход: %s ===' % d, 4)
+            moved, mlogs = nc_move_entries_batch(texts, groups)
+            for name in sorted(texts):
+                if name not in moved:
+                    continue
+                try:
+                    ctx = texts[name]
+                    ctx = nc_explicit_leads(ctx, orig[name].decode('latin-1'))
+                    ctx, n_dla = nc_update_dla(ctx)
+                    logs = list(mlogs.get(name, []))
+                    if n_dla:
+                        logs.append('  CLN(DLA) пересчитан: %d контуров' % n_dla)
+                    bpath = os.path.join(bdir, name)
+                    if not os.path.isfile(bpath):
+                        os.makedirs(bdir, exist_ok=True)
+                        with open(bpath, 'wb') as f:
+                            f.write(orig[name])
+                    tmp = os.path.join(d, name + '.movetmp')
+                    with open(tmp, 'wb') as f:
+                        f.write(ctx.encode('latin-1'))
+                    os.replace(tmp, os.path.join(d, name))
+                    n_files += 1
+                    self.settext('%s: вход/выход перенесён' % name, 4)
+                    for l in logs:
+                        self.settext(l, 0)
+                except Exception as e:
+                    n_err += 1
+                    self.settext('%s: ОШИБКА %s' % (name, e), 5)
+            self.settext('ИТОГО: файлов %d, ошибок %d (оригиналы: %s)' % (n_files, n_err, bdir), 4)
+            if not n_files:
+                self.settext('Вход/выход уже на прямой или перенос невозможен.', 4)
+        except Exception as e:
+            n_err += 1
+            self.settext('ОШИБКА: %s' % e, 5)
+        finally:
+            self._busy = False
+            self.entry_btn.config(state=NORMAL)
+            self.settext = _settext
+            self.progress['value'] = 0
+        if n_files and self.cur_dirs and \
+                os.path.normcase(os.path.normpath(self.cur_dirs[0])) == os.path.normcase(os.path.normpath(d)):
+            self._skip_auto_fix = True
+            try:
+                self.serchErr('', resolved=self.cur_dirs)
+            except Exception as e:
+                self.settext('Не удалось обновить превью: %s' % e, 5)
+            finally:
+                self._skip_auto_fix = False
+            self.settext('')
+            for t, c in fix_lines:
+                self.settext(t, c)
+            self.text.see(END)
+        if self._poll_job is not None and self.cur_dirs and self.cur_dirs[0] == d:
+            self._poll_snap = dir_snapshot(d)
+        return d
 
     def fix_gcode(self, d=None, auto=False, refresh=False):
         """auto=True - авто Fix при проверке: папка задана, без вопросов, в лог только правки.
@@ -4330,49 +4493,6 @@ class ErrAnc(Frame):
             self.update_idletasks()
         self.progress['maximum'] = 3 * len(items) + 1
         texts = {it[1]: it[3].decode('latin-1') for it in items}
-        move_logs, moved_files = {}, set()
-        if st.get('fix_move_entry', 0):
-            orig_start = {}
-            for it in items:
-                if it[5] != 2:
-                    for ct, c in nc_contours(texts[it[1]]).items():
-                        orig_start[(it[1], ct)] = c['start']
-            for it in items:
-                if it[5] == 2:                 # 3D не трогаем
-                    continue
-                step('перенос входа ' + it[1])
-                mt, mlog, mn = nc_move_entries(texts[it[1]])
-                if mt is not None:
-                    texts[it[1]] = mt
-                    moved_files.add(it[1])
-                if mlog:
-                    move_logs[it[1]] = mlog
-            # пары прямой/обратный проход: обратный - в ту же точку входа, что и прямой
-            if moved_files:
-                cts_all = {}
-                for it in items:
-                    if it[5] != 2:
-                        for ct, c in nc_contours(texts[it[1]]).items():
-                            cts_all[(it[1], ct)] = c
-                tg = {}
-                for (fa, ca), (fb, cb) in nc_find_pairs(cts_all):
-                    if fa not in moved_files and fb not in moved_files:
-                        continue
-                    # только пары, у которых CAM поставил вход в одну точку (её и надо сохранить общей)
-                    oa, ob = orig_start.get((fa, ca)), orig_start.get((fb, cb))
-                    if oa is None or ob is None or math.hypot(oa[0] - ob[0], oa[1] - ob[1]) > 0.01:
-                        continue
-                    sa, sb = cts_all[(fa, ca)]['start'], cts_all[(fb, cb)]['start']
-                    if math.hypot(sa[0] - sb[0], sa[1] - sb[1]) > 1e-3:
-                        tg.setdefault(fb, {})[cb] = sa
-                for fb, tgt in tg.items():
-                    mt, mlog, mn = nc_move_entries(texts[fb], targets=tgt)
-                    if mt is not None:
-                        texts[fb] = mt
-                        moved_files.add(fb)
-                    if mn < len(tgt):
-                        move_logs.setdefault(fb, []).append(
-                            '  ! обратных проходов не удалось перенести в точку входа прямого: %d' % (len(tgt) - mn))
         grp_of = {it[1]: it[5] for it in items}
         conts = {}
         for nm, tx in texts.items():
@@ -4395,9 +4515,7 @@ class ErrAnc(Frame):
             step('исправление ' + nm)
             nt, lg, st3 = nc_fix_text(texts[nm], min_radius=rmins[grp], skip_ct=skip.get(nm, ()),
                                        sym_ct=sym.get(nm, ()), protect=prot.get(nm, ()), fix_radius=fix_r)
-            if nt is None and nm in moved_files:
-                nt = texts[nm]                 # перенесён только вход
-            results[nm] = [nt, move_logs.get(nm, []) + lg, st3]
+            results[nm] = [nt, lg, st3]
         n_pair_ok, rebuilt = 0, {}
         # образцы: исправленные прямые проходы (каждый файл разбирается один раз)
         canon_c = {}
